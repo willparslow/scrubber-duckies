@@ -4,7 +4,7 @@
 # The Firebase project comes from .firebaserc.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PROJECT=$(node -e "console.log(require('./.firebaserc').projects.default)")
+PROJECT=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.firebaserc', 'utf8')).projects.default)")
 if [ "$PROJECT" = "YOUR-FIREBASE-PROJECT-ID" ]; then
   echo "Put your Firebase project ID in .firebaserc first (Firebase console → Project settings)."; exit 1
 fi
