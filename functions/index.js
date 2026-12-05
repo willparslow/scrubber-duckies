@@ -1,67 +1,54 @@
-// Scrubber Duckies push notifications.
-// Runs whenever a house changes, and sends a notification to the other people in that house.
-// Deploy: see SETUP.md, "Push notifications".
-
+// The notification sender. Shared, identical in every app: settings are in config.js,
+// and what to say is in notify.js. Deploy: see SETUP.md, "Notifications".
 const { onDocumentUpdated } = require('firebase-functions/v2/firestore');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
 const { setGlobalOptions, logger } = require('firebase-functions/v2');
 const admin = require('firebase-admin');
-const { notificationsFor } = require('./notify');
+const cfg = require('./config');
+const { notificationsFor, remindersFor } = require('./notify');
+const { sendNotes, localTime } = require('./send');
 
 admin.initializeApp();
+setGlobalOptions({ region: cfg.REGION, maxInstances: 3, memory: '256MiB' });
+const db = () => admin.firestore();
 
-// Must match your Firestore database's location (Firebase console → Firestore Database → the location
-// shown at the top of the Data tab, or in Project settings). europe-west2 = London.
-// If yours says eur3 use 'europe-west1'; if it says nam5 use 'us-central1'.
-const REGION = 'europe-west2';
-setGlobalOptions({ region: REGION, maxInstances: 3, memory: '256MiB' });
-
-const APP_URL = 'https://willparslow.github.io/scrubber-duckies/';
-
-exports.houseNotifications = onDocumentUpdated('homes/{hid}', async (event) => {
-  const before = event.data?.before?.data();
-  const after = event.data?.after?.data();
-  const notes = notificationsFor(before, after);
-  if (!notes.length) return;
-
-  const hid = event.params.hid;
-  const db = admin.firestore();
-  const subs = await db.collection('pushTokens').where('homeId', '==', hid).get();
-  if (subs.empty) return;
-  const memberEmails = new Set(after.memberEmails || []);
-
-  const sends = [];
-  for (const doc of subs.docs) {
-    const sub = doc.data();
-    if (!memberEmails.has(sub.email)) continue;          // left the house
-    const prefs = { jobs: true, oneoffs: true, levels: true, ducks: true, ...(sub.prefs || {}) };
-    for (const n of notes) {
-      if (!prefs[n.type]) continue;
-      if (n.to === 'others' && n.exceptKey === sub.key) continue;
-      for (const token of sub.tokens || []) sends.push({ doc, token, n });
-    }
-  }
-  if (!sends.length) return;
-
-  const results = await Promise.allSettled(sends.map(({ token, n }) => admin.messaging().send({
-    token,
-    // Data only: the app's service worker shows it (title, body, which notification to replace)
-    data: { title: n.title, body: n.body, tag: n.tag, url: APP_URL },
-    webpush: { headers: { Urgency: 'high', TTL: String(6 * 60 * 60) } },
-  })));
-
-  // Forget phones that have uninstalled the app or turned notifications off
-  const dead = new Map();
-  results.forEach((r, i) => {
-    if (r.status === 'fulfilled') return;
-    const code = r.reason?.errorInfo?.code || r.reason?.code || '';
-    if (code.includes('registration-token-not-registered') || code.includes('invalid-registration-token') || code.includes('invalid-argument')) {
-      const { doc, token } = sends[i];
-      if (!dead.has(doc.id)) dead.set(doc.id, { ref: doc.ref, tokens: [] });
-      dead.get(doc.id).tokens.push(token);
-    } else {
-      logger.warn('Push failed', code || r.reason?.message);
-    }
+// When a space changes: tell the people in it (shared) or its owner (personal, e.g. from another device)
+if (cfg.ACTIVITY) {
+  exports.spaceChanged = onDocumentUpdated(`${cfg.COLLECTION}/{id}`, async (event) => {
+    const before = event.data?.before?.data();
+    const after = event.data?.after?.data();
+    const notes = notificationsFor(before, after);
+    if (!notes.length) return;
+    const id = event.params.id;
+    const subs = await db().collection('pushTokens').where('spaceId', '==', id).get();
+    if (subs.empty) return;
+    const memberEmails = cfg.SPACE === 'shared' ? new Set(after.memberEmails || []) : null;
+    const delivered = await sendNotes(subs.docs, notes, { appUrl: cfg.APP_URL, memberEmails });
+    logger.info(`Space ${id}: ${notes.length} notification(s), ${delivered} delivered`);
   });
-  await Promise.all([...dead.values()].map(({ ref, tokens }) => ref.update({ tokens: admin.firestore.FieldValue.arrayRemove(...tokens) })));
-  logger.info(`House ${hid}: ${notes.length} notification(s), ${sends.length} send(s), ${results.filter((r) => r.status === 'fulfilled').length} delivered`);
-});
+}
+
+// Once an hour: ask notify.js whether anyone is due a reminder, in their own time zone
+if (cfg.REMINDERS) {
+  exports.hourlyReminders = onSchedule({ schedule: '0 * * * *', timeZone: cfg.TIME_ZONE }, async () => {
+    const subs = await db().collection('pushTokens').get();
+    const bySpace = new Map();
+    for (const doc of subs.docs) {
+      const id = doc.data().spaceId; if (!id) continue;
+      if (!bySpace.has(id)) bySpace.set(id, []);
+      bySpace.get(id).push(doc);
+    }
+    let delivered = 0;
+    for (const [id, docs] of bySpace) {
+      const snap = await db().collection(cfg.COLLECTION).doc(id).get();
+      if (!snap.exists) continue;
+      const space = snap.data();
+      const memberEmails = cfg.SPACE === 'shared' ? new Set(space.memberEmails || []) : null;
+      for (const doc of docs) {
+        const notes = remindersFor(space, doc.data(), localTime(doc.data().tz));
+        if (notes.length) delivered += await sendNotes([doc], notes, { appUrl: cfg.APP_URL, memberEmails });
+      }
+    }
+    logger.info(`Reminders: ${delivered} delivered`);
+  });
+}

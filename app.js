@@ -1,45 +1,34 @@
-import * as cfg from './firebase-config.js';
-const { firebaseConfig, FIREBASE_VERSION } = cfg;
-const VAPID_KEY = cfg.vapidKey || null;   // optional: only needed for push notifications
+// ------------------------------------------------------------------
+//  Scrubber Duckies: house jobs, with a duckie for every one done.
+//  Built on the app template: sign-in, houses, invites, syncing, offline,
+//  Settings, updates and notifications all come from core/.
+//  This file is just the jobs, the duckies and the celebrations.
+//
+//  Data (one document per house, homes/{id}):
+//    jobs:     { [id]: { name, freq: daily|weekly|fortnightly|monthly|oneoff, order, pts?, days?, bin?, duck?, by?, created? } }
+//    log:      { [entryId]: { job, by, at, pts, name?, sweep?, unlocks? } }   one entry per job done, so phones never clash
+//    ducks:    { [personKey]: number }                                      added to with INC, never overwritten
+//    unlocked: { [monthlyJobId]: true }                                     rare ducks collected
+//  plus name, members, memberEmails, pendingInvites (looked after by core/).
+// ------------------------------------------------------------------
+import { startApp, ctx, update, render, openSheet, closeSheet, refreshSheet, openConfirm } from './core/framework.js';
+import { DEL, INC, esc, rid, slug, plural, toast, appLink, ls } from './core/util.js';
 
-/* ------------------------------------------------------------------ *
- *  Scrubber Duckies: house jobs, with a duckie for every one done.
- *  Each house lives in ONE Firestore document (homes/{id}) shared by the
- *  people in it. New houses need a single-use invite code from Will (the
- *  admin); people join an existing house by email invite. Firestore's offline cache keeps it working with no signal;
- *  changes sync when signal returns. Each job done is its own log entry,
- *  so two phones ticking things at the same time never clash.
- *  With no Firebase config it runs in "demo mode" (this phone only).
- * ------------------------------------------------------------------ */
+// Keys from before the template: keep the house id (so it opens offline straight away) and the Pond tab
+try {
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k?.startsWith('sd.hid:') && !localStorage.getItem(`sd.space:${k.slice(7)}`)) localStorage.setItem(`sd.space:${k.slice(7)}`, localStorage.getItem(k));
+  }
+  if (localStorage.getItem('sd.tab') === 'pond') localStorage.setItem('sd.tab', 'settings');
+} catch { /* private browsing */ }
 
-const DEL = Symbol('delete');
-const INCK = Symbol('increment');
-const INC = (n) => ({ [INCK]: n });
-const app = document.getElementById('app');
-const tabbar = document.getElementById('tabbar');
-const sheetEl = document.getElementById('sheet');
+let S = null;                                   // the house document (same as ctx.S)
+const me = () => ctx.me;
+const ui = { sound: ls.get('sound') !== '0' };
+let seenLog = null;                             // log ids already seen, so others' new jobs can pop up a note
+let pruned = false, ensured = false;
 const celEl = document.getElementById('cel');
-
-let store = null;   // demo or firebase store
-let S = null;       // the house document
-let meta = {};      // { fromCache, pending, exists }
-let unsub = null;
-let me = null;      // { uid, email, key, name, verified }
-let saveError = null;
-let hid = null;          // the house this person is in
-let onboarding = null;   // { screen: 'loading'|'welcome'|'create'|'invited'|'verify'|'error', ... } while not in a house
-let isAdminUser = false; // Will: can make invite codes and publish the starter job list
-let adminData = null;
-let seenLog = null;   // log ids already seen, so the other person's new jobs can pop up a note
-let pruned = false;
-
-const ls = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
-
-const ui = {
-  tab: ls.get('sd.tab') || 'today',
-  sheet: null,          // { type: 'undo', eid } | { type: 'jobs' } (Manage jobs) | { type: 'confirm', ... }
-  sound: ls.get('sd.sound') !== '0',
-};
 
 /* ---------------- the jobs ---------------- */
 const FREQS = {
@@ -91,13 +80,18 @@ function spareDuck() {
   const [name, color, hat] = [...RARE, ...SPARE_DUCKS].find(([n]) => !used.has(n)) || ['Mystery Duck', '#FFC93C', 'captain'];
   return { name, color, hat };
 }
-function newHouse(person, name, jobs) {
-  return {
-    name, memberEmails: [person.email], pendingInvites: {},
-    jobs: jobs || {}, log: {}, ducks: { [person.key]: 0 }, unlocked: {},
-    members: { [person.key]: { name: person.name, email: person.email, joined: Date.now() } },
-    createdAt: Date.now(),
-  };
+/** A copy of a house's jobs for others to start from: no one-offs, no set days, nothing personal */
+function starterFrom(jobs) {
+  const out = {};
+  for (const [id, j] of Object.entries(jobs || {})) {
+    if (j.freq === 'oneoff') continue;
+    const c = { name: j.name, freq: j.freq, order: j.order ?? 0 };
+    if (Number(j.pts) > 0) c.pts = Number(j.pts);
+    if (j.bin) c.bin = true;
+    if (j.duck) c.duck = j.duck;
+    out[id] = c;
+  }
+  return { jobs: out, jobCount: Object.keys(out).length };
 }
 
 const LEVELS = [
@@ -116,13 +110,8 @@ const PALETTE = [
 ];
 
 /* ---------------- helpers ---------------- */
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const rid = () => Math.random().toString(36).slice(2, 8);
-const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'job';
-const keyOf = (email) => String(email).toLowerCase().replace(/[^a-z0-9]/g, '_');
 const pick = (a) => a[Math.floor(Math.random() * a.length)];
 const rnd = (a, b) => a + Math.random() * (b - a);
-const firstName = (s) => String(s || '').trim().split(/\s+/)[0] || 'Someone';
 const tick = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
 function startOfDay(t = Date.now()) { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
@@ -151,7 +140,7 @@ function setDayRound(days) {
   }
   return { start, next };
 }
-const nextLabel = (k, days) => k === 0 ? 'today' : k === 1 ? 'tomorrow' : DAY_NAMES[(new Date().getDay() + k) % 7];
+const nextLabel = (k) => k === 0 ? 'today' : k === 1 ? 'tomorrow' : DAY_NAMES[(new Date().getDay() + k) % 7];
 const daysAgo = (at) => Math.round((startOfDay() - startOfDay(at)) / 864e5);
 const hhmm = (at) => new Date(at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 function when(at) {
@@ -161,23 +150,7 @@ function when(at) {
   if (d < 7) return new Date(at).toLocaleDateString('en-GB', { weekday: 'long' });
   return new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 }
-const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const duckies = (n) => `+${n} ${n === 1 ? 'duckie' : 'duckies'}`;
-
-function toast(msg, ms = 2400) {
-  const t = document.getElementById('toast');
-  t.innerHTML = msg; t.classList.add('show');
-  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), ms);
-}
-function setPath(obj, path, v) {
-  const ks = path.split('.'); let o = obj;
-  for (let i = 0; i < ks.length - 1; i++) { if (typeof o[ks[i]] !== 'object' || o[ks[i]] === null) o[ks[i]] = {}; o = o[ks[i]]; }
-  const k = ks.at(-1);
-  if (v === DEL) delete o[k];
-  else if (v && typeof v === 'object' && INCK in v) o[k] = (Number(o[k]) || 0) + v[INCK];
-  else o[k] = v;
-}
-const update = (changes) => store.update(changes);
 
 /* ---------------- the duck ---------------- */
 function duck(color = '#FFC93C', hat = 'foam', label = '') {
@@ -203,312 +176,7 @@ function duck(color = '#FFC93C', hat = 'foam', label = '') {
 }
 const LOCKED = '#C9D3D6';
 
-/* ---------------- stores ----------------
- * Both stores expose the same API. The Firebase one is the real thing; the demo one simulates the
- * same server (several houses, invites, codes) in this browser so every flow can be tried and tested
- * (open tabs with ?demo&as=someone@demo.test).
- * Data model:
- *   homes/{id}        one house: name, memberEmails[], members{key:{name,email,joined}}, pendingInvites{key:{email,at}},
- *                     createdWithCode, plus jobs, log, ducks, unlocked. (Will & Tessa's original house is homes/main.)
- *   invites/{email}   a waiting email invite: homeId, homeName, invitedBy, at
- *   inviteCodes/{c}   admin-made, single-use codes for starting a new house: usedBy, usedByName, usedAt
- *   starter/current   a job list new houses can start with (admin publishes it from their own jobs)
- */
-const houseErr = (msg) => Object.assign(new Error(msg), { friendly: msg });
-const CODE_WORDS = ['DUCK', 'SUDS', 'MOP', 'SOAP', 'FOAM', 'TOWEL', 'BROOM', 'SPONGE', 'BUBBLE', 'QUACK', 'POND', 'SPLASH'];
-function makeCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const r = crypto.getRandomValues(new Uint32Array(6));
-  return `${CODE_WORDS[r[0] % CODE_WORDS.length]}-${[1, 2, 3, 4, 5].map((i) => chars[r[i] % chars.length]).join('')}`;
-}
-/** A copy of a house's jobs for others to start from: no one-offs, no set days, nothing personal */
-function starterFrom(jobs) {
-  const out = {};
-  for (const [id, j] of Object.entries(jobs || {})) {
-    if (j.freq === 'oneoff') continue;
-    const c = { name: j.name, freq: j.freq, order: j.order ?? 0 };
-    if (Number(j.pts) > 0) c.pts = Number(j.pts);
-    if (j.bin) c.bin = true;
-    if (j.duck) c.duck = j.duck;
-    out[id] = c;
-  }
-  return { jobs: out, jobCount: Object.keys(out).length, updatedAt: Date.now() };
-}
-
-function demoStore() {
-  const params = new URLSearchParams(location.search);
-  const email = (params.get('as') || 'will@demo.test').toLowerCase();
-  const KEY = 'sd.fakedb2';
-  const load = () => { try { return JSON.parse(ls.get(KEY)) || null; } catch { return null; } };
-  let db = load() || { homes: {}, invites: {}, codes: {}, starter: null };
-  const save = () => { ls.set(KEY, JSON.stringify(db)); emit(); };
-  const user = { uid: keyOf(email), email, key: keyOf(email), name: firstName(email.split('@')[0].replace(/^./, (c) => c.toUpperCase())), verified: true };
-  const isAdminUser = email.startsWith('will');
-  let current = null, cb = null, errCb = null;
-  function emit() {
-    if (!cb || !current) return;
-    const h = db.homes[current];
-    if (h && !h.memberEmails.includes(email)) return errCb?.({ code: 'permission-denied' });
-    cb(h ? structuredClone(h) : null, { exists: !!h });
-  }
-  addEventListener('storage', (e) => { if (e.key === KEY) { db = load() || db; emit(); } });
-  const tick0 = () => new Promise((r) => setTimeout(r, 0));
-  return {
-    kind: 'demo',
-    me: () => user,
-    async findHouse() {
-      await tick0();
-      return Object.keys(db.homes).find((id) => db.homes[id].memberEmails.includes(email)) || null;
-    },
-    async getInvite() { await tick0(); return db.invites[email] || null; },
-    async starterInfo() { await tick0(); return db.starter ? { jobCount: db.starter.jobCount, updatedAt: db.starter.updatedAt } : null; },
-    async createHouse({ name, code, starter }) {
-      await tick0();
-      if (!isAdminUser) {
-        const c = db.codes[code];
-        if (!c) throw houseErr('That invite code isn’t right. Check it with Will.');
-        if (c.usedBy) throw houseErr('That invite code has already been used.');
-      }
-      const id = 'h' + rid();
-      const jobs = starter ? (db.starter?.jobs || defaultJobs()) : {};
-      db.homes[id] = { ...newHouse(user, name, jobs), createdWithCode: code || '' };
-      if (code && db.codes[code]) Object.assign(db.codes[code], { usedBy: id, usedByName: name, usedAt: Date.now() });
-      save(); return id;
-    },
-    async joinHouse(inv) {
-      await tick0();
-      const h = db.homes[inv.homeId];
-      if (!h) throw houseErr('That house no longer exists.');
-      if (!h.memberEmails.includes(email)) h.memberEmails.push(email);
-      h.members[user.key] = { name: user.name, email, joined: Date.now() };
-      delete h.pendingInvites[user.key]; delete db.invites[email];
-      save(); return inv.homeId;
-    },
-    async declineInvite() { delete db.invites[email]; save(); },
-    async invite(to) {
-      await tick0();
-      const h = db.homes[current];
-      if (h.memberEmails.includes(to)) throw houseErr(`${to} is already in this house.`);
-      if (db.invites[to]) throw houseErr(`${to} already has an invite waiting.`);
-      db.invites[to] = { homeId: current, homeName: h.name, invitedBy: user.name, at: Date.now() };
-      h.pendingInvites[keyOf(to)] = { email: to, at: Date.now() }; save();
-    },
-    async cancelInvite(to) { delete db.invites[to]; delete db.homes[current].pendingInvites[keyOf(to)]; save(); },
-    async removeMember(who) {
-      const h = db.homes[current];
-      h.memberEmails = h.memberEmails.filter((e) => e !== who); delete h.members[keyOf(who)];
-      if (!h.memberEmails.length) delete db.homes[current];
-      save();
-    },
-    async isAdmin() { return isAdminUser; },
-    async admin() {
-      await tick0();
-      return {
-        codes: Object.entries(db.codes).map(([code, c]) => ({ code, ...c })).sort((a, b) => b.createdAt - a.createdAt),
-        starter: db.starter && { jobCount: db.starter.jobCount, updatedAt: db.starter.updatedAt },
-        houses: Object.entries(db.homes).map(([id, h]) => ({ id, name: h.name, count: h.memberEmails.length })),
-      };
-    },
-    async newCode() { const code = makeCode(); db.codes[code] = { usedBy: null, createdAt: Date.now() }; save(); return code; },
-    async deleteCode(code) { delete db.codes[code]; save(); },
-    async publishStarter(jobs) { db.starter = starterFrom(jobs); save(); },
-    open(id) { current = id; },
-    close() { current = null; },
-    start(fn, onErr) { cb = fn; errCb = onErr; setTimeout(emit, 0); return () => { cb = null; }; },
-    update(changes) { const h = db.homes[current]; if (!h) return; for (const [p, v] of Object.entries(changes)) setPath(h, p, v); save(); },
-    signOut() { location.search = ''; },
-  };
-}
-
-async function firebaseStore() {
-  const base = `https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}`;
-  const [fbApp, fs, fa] = await Promise.all([
-    import(`${base}/firebase-app.js`),
-    import(`${base}/firebase-firestore.js`),
-    import(`${base}/firebase-auth.js`),
-  ]);
-  const fapp = fbApp.initializeApp(firebaseConfig);
-  const db = fs.initializeFirestore(fapp, {
-    // Single-tab mode with forced ownership: the open app always owns the offline cache and sends its own
-    // changes. (Multi-tab mode can leave writes queued behind a stale, suspended copy of the page on iPhone.)
-    localCache: fs.persistentLocalCache({ tabManager: fs.persistentSingleTabManager({ forceOwnership: true }) }),
-  });
-  const auth = fa.getAuth(fapp);
-  let ref = null;
-  const H = (id) => fs.doc(db, 'homes', id);
-  const D = (...p) => fs.doc(db, ...p);
-  const meNow = () => {
-    const u = auth.currentUser; if (!u) return null;
-    const email = (u.email || '').toLowerCase();
-    return { uid: u.uid, email, key: keyOf(email), name: firstName(u.displayName || email.split('@')[0]), verified: u.emailVerified };
-  };
-  const toFs = (changes) => {
-    const out = {};
-    for (const [p, v] of Object.entries(changes)) {
-      out[p] = v === DEL ? fs.deleteField() : (v && typeof v === 'object' && INCK in v) ? fs.increment(v[INCK]) : v;
-    }
-    return out;
-  };
-  return {
-    kind: 'firebase',
-    me: meNow,
-    onAuth: (fn) => fa.onAuthStateChanged(auth, fn),
-    signIn: (e, p) => fa.signInWithEmailAndPassword(auth, e, p),
-    signUp: async (e, p) => { const c = await fa.createUserWithEmailAndPassword(auth, e, p); await fa.sendEmailVerification(c.user).catch(() => {}); },
-    reset: (e) => fa.sendPasswordResetEmail(auth, e),
-    sendVerification: () => fa.sendEmailVerification(auth.currentUser),
-    async reloadUser() { await auth.currentUser.reload(); await auth.currentUser.getIdToken(true); return meNow(); },
-    async google() {
-      const provider = new fa.GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      // Popup only: the redirect flow breaks on iPhones when the app isn't hosted on Firebase's own domain
-      await fa.signInWithPopup(auth, provider);
-    },
-    signOut: () => fa.signOut(auth),
-
-    /** Which house is this person in? Cached id first (works offline), then ask the server. */
-    async findHouse() {
-      const me = meNow();
-      const cached = ls.get(`sd.hid:${me.uid}`);
-      if (cached) return cached;   // the snapshot listener notices if they've since been removed
-      try {
-        const res = await fs.getDocs(fs.query(fs.collection(db, 'homes'), fs.where('memberEmails', 'array-contains', me.email), fs.limit(1)));
-        if (!res.empty) return res.docs[0].id;
-      } catch (e) { if (e.code !== 'permission-denied') throw e; }
-      // One-off: Will & Tessa's original house from before houses could be shared. Its owners add themselves.
-      try {
-        const legacy = await fs.getDoc(H('main'));
-        if (legacy.exists()) {
-          await fs.updateDoc(H('main'), {
-            name: legacy.data().name || 'Our house',
-            memberEmails: fs.arrayUnion(me.email),
-            [`members.${me.key}`]: legacy.data().members?.[me.key] || { name: me.name, email: me.email, joined: Date.now() },
-          });
-          return 'main';
-        }
-      } catch { /* not one of its owners */ }
-      return null;
-    },
-    async getInvite() {
-      const snap = await fs.getDoc(D('invites', meNow().email));
-      return snap.exists() ? snap.data() : null;
-    },
-    async starterInfo() {
-      const s = await fs.getDoc(D('starter', 'current'));
-      return s.exists() ? { jobCount: s.data().jobCount, updatedAt: s.data().updatedAt } : null;
-    },
-    async createHouse({ name, code, starter }) {
-      const me = meNow();
-      const newRef = fs.doc(fs.collection(db, 'homes'));
-      let jobs = {};
-      if (starter) {
-        const s = await fs.getDoc(D('starter', 'current')).catch(() => null);
-        jobs = s?.exists() ? s.data().jobs : defaultJobs();
-      }
-      const data = { ...newHouse(me, name, jobs), createdWithCode: code || '' };
-      if (!code) { await fs.setDoc(newRef, data); return newRef.id; }   // admin only
-      const codeRef = D('inviteCodes', code);
-      await fs.runTransaction(db, async (tx) => {
-        const c = await tx.get(codeRef).catch(() => null);
-        if (!c || !c.exists()) throw houseErr('That invite code isn’t right. Check it with Will.');
-        if (c.data().usedBy) throw houseErr('That invite code has already been used.');
-        tx.set(newRef, data);
-        tx.update(codeRef, { usedBy: newRef.id, usedByName: name, usedAt: Date.now() });
-      });
-      return newRef.id;
-    },
-    async joinHouse(inv) {
-      const me = meNow();
-      const batch = fs.writeBatch(db);
-      batch.update(H(inv.homeId), {
-        memberEmails: fs.arrayUnion(me.email),
-        [`members.${me.key}`]: { name: me.name, email: me.email, joined: Date.now() },
-        [`pendingInvites.${me.key}`]: fs.deleteField(),
-      });
-      batch.delete(D('invites', me.email));
-      await batch.commit();
-      return inv.homeId;
-    },
-    declineInvite: () => fs.deleteDoc(D('invites', meNow().email)),
-    async invite(to) {
-      if ((S.memberEmails || []).includes(to)) throw houseErr(`${to} is already in this house.`);
-      try {
-        await fs.setDoc(D('invites', to), { homeId: ref.id, homeName: S.name || 'our house', invitedBy: meNow().name, at: Date.now() });
-      } catch (e) {
-        throw houseErr(e.code === 'permission-denied' ? `${to} already has an invite waiting from another house.` : `Couldn’t send the invite: ${e.code || e.message}`);
-      }
-      await fs.updateDoc(ref, { [`pendingInvites.${keyOf(to)}`]: { email: to, at: Date.now() } });
-    },
-    async cancelInvite(to) {
-      await fs.deleteDoc(D('invites', to)).catch(() => {});
-      await fs.updateDoc(ref, { [`pendingInvites.${keyOf(to)}`]: fs.deleteField() });
-    },
-    async removeMember(who) {
-      if (S.memberEmails.length === 1 && S.memberEmails[0] === who) return fs.deleteDoc(ref);   // last one out
-      await fs.updateDoc(ref, { memberEmails: fs.arrayRemove(who), [`members.${keyOf(who)}`]: fs.deleteField() });
-    },
-    async isAdmin() { try { await fs.getDoc(D('admin', 'check')); return true; } catch { return false; } },
-    async admin() {
-      const [codes, st, homes] = await Promise.all([
-        fs.getDocs(fs.collection(db, 'inviteCodes')),
-        fs.getDoc(D('starter', 'current')),
-        fs.getDocs(fs.collection(db, 'homes')),
-      ]);
-      return {
-        codes: codes.docs.map((d) => ({ code: d.id, ...d.data() })).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)),
-        starter: st.exists() ? { jobCount: st.data().jobCount, updatedAt: st.data().updatedAt } : null,
-        houses: homes.docs.map((d) => ({ id: d.id, name: d.data().name || d.id, count: (d.data().memberEmails || []).length })),
-      };
-    },
-    async newCode() { const code = makeCode(); await fs.setDoc(D('inviteCodes', code), { usedBy: null, createdAt: Date.now() }); return code; },
-    deleteCode: (code) => fs.deleteDoc(D('inviteCodes', code)),
-    publishStarter: (jobs) => fs.setDoc(D('starter', 'current'), starterFrom(jobs)),
-
-    /* -- push notifications -- */
-    pushAvailable: () => !!VAPID_KEY,
-    async enablePush(prefs) {
-      const msg = await import(`${base}/firebase-messaging.js`);
-      if (!(await msg.isSupported())) throw houseErr('This phone or browser can’t do notifications.');
-      const reg = await navigator.serviceWorker.ready;
-      const token = await msg.getToken(msg.getMessaging(fapp), { vapidKey: VAPID_KEY, serviceWorkerRegistration: reg });
-      if (!token) throw houseErr('Couldn’t get a notification address for this phone.');
-      const me = meNow();
-      await fs.setDoc(D('pushTokens', me.uid), { homeId: hid, email: me.email, key: me.key, tokens: fs.arrayUnion(token), prefs, updatedAt: Date.now() }, { merge: true });
-      return token;
-    },
-    async disablePush(token) {
-      const me = meNow();
-      try { const msg = await import(`${base}/firebase-messaging.js`); await msg.deleteToken(msg.getMessaging(fapp)); } catch {}
-      await fs.updateDoc(D('pushTokens', me.uid), { tokens: fs.arrayRemove(token) }).catch(() => {});
-    },
-    async pushPrefs() { const d = await fs.getDoc(D('pushTokens', meNow().uid)).catch(() => null); return d?.exists() ? d.data().prefs || null : null; },
-    setPushPrefs: (prefs) => fs.updateDoc(D('pushTokens', meNow().uid), { prefs, updatedAt: Date.now() }),
-    /** Notifications follow you to whichever house you're in */
-    syncPushHome(id) { fs.updateDoc(D('pushTokens', meNow().uid), { homeId: id, updatedAt: Date.now() }).catch(() => {}); },
-
-    open(id) { ref = H(id); },
-    close() { ref = null; },
-    start(fn, onErr) {
-      return fs.onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
-        fn(snap.exists() ? snap.data() : null, { exists: snap.exists(), fromCache: snap.metadata.fromCache, pending: snap.metadata.hasPendingWrites });
-      }, onErr);
-    },
-    // Not awaited: when offline, Firestore applies the change locally at once and queues it.
-    update(changes) {
-      if (!ref) return;
-      fs.updateDoc(ref, toFs(changes)).then(() => { if (saveError) { saveError = null; render(); } }).catch((e) => {
-        console.error('Save failed', e);
-        saveError = e.code || e.message; render();
-      });
-    },
-  };
-}
-
 /* ---------------- derived data ---------------- */
-function normalize(d) {
-  d.jobs ||= {}; d.log ||= {}; d.ducks ||= {}; d.unlocked ||= {}; d.members ||= {}; d.memberEmails ||= []; d.pendingInvites ||= {};
-  return d;
-}
 const jobsOf = (freq) => Object.entries(S.jobs).filter(([, j]) => j.freq === freq).map(([id, j]) => ({ id, ...j })).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 const entries = () => Object.entries(S.log).map(([eid, e]) => ({ eid, ...e })).sort((a, b) => b.at - a.at);
 function lastFor(jobId) { let best = null; for (const [eid, e] of Object.entries(S.log)) if (e.job === jobId && (!best || e.at > best.at)) best = { eid, ...e }; return best; }
@@ -523,12 +191,12 @@ function person(key) {
 }
 const totalDucks = () => Object.values(S.ducks).reduce((a, b) => a + Math.max(0, Number(b) || 0), 0);
 
-/** Where a job stands right now */
 /** How many times a job's been done since `since`, and by whom (in order, no repeats) */
 function roundOf(jobId, since) {
   const es = Object.values(S.log).filter((e) => e.job === jobId && e.at >= since).sort((a, b) => a.at - b.at);
   return { count: es.length, doers: [...new Set(es.map((e) => e.by))] };
 }
+/** Where a job stands right now */
 function status(job) {
   const last = lastFor(job.id);
   const days = last ? daysAgo(last.at) : null;
@@ -634,13 +302,13 @@ function complete(id) {
     const sweptToday = Object.values(S.log).some((e) => e.sweep && e.at >= startOfDay());
     if (!sweptToday && others.every((j) => status(j).done)) { sweep = true; pts += 5; }
   }
-  const eid = `${Date.now().toString(36)}${rid()}`;
-  const entry = { job: id, by: me.key, at: Date.now(), pts };
+  const eid = `${Date.now().toString(36)}${rid().slice(0, 6)}`;
+  const entry = { job: id, by: me().key, at: Date.now(), pts };
   if (job.freq === 'oneoff') entry.name = job.name;
   if (sweep) entry.sweep = true;
   const isNewDuck = job.freq === 'monthly' && job.duck && !S.unlocked[id];
   if (isNewDuck) entry.unlocks = true;
-  const ch = { [`log.${eid}`]: entry, [`ducks.${me.key}`]: INC(pts) };
+  const ch = { [`log.${eid}`]: entry, [`ducks.${me().key}`]: INC(pts) };
   if (isNewDuck) ch[`unlocked.${id}`] = true;
   seenLog?.add(eid);
   update(ch);
@@ -648,7 +316,7 @@ function complete(id) {
   const after = before + pts;
   const lb = levelOf(before), la = levelOf(after);
   const levelUp = la.name !== lb.name ? la.name : null;
-  const by = person(me.key).name;
+  const by = person(me().key).name;
   if (sweep) celebrate('sweep', { title: 'Clean sweep!', sub: `All ${jobsOf('daily').length} daily jobs done today. Bonus duckies!`, pts, levelUp });
   else if (job.freq === 'daily') celebrate('daily', { title: pick(DAILY_TITLES), sub: `${job.name} · ${by}`, pts, levelUp });
   else if (job.freq === 'oneoff') {
@@ -675,28 +343,14 @@ function undo(eid) {
   toast(`Undone: ${esc(S.jobs[e.job]?.name || e.name || 'job')}`);
 }
 
-/* ---------------- render ---------------- */
-function syncBadge() {
-  if (store?.kind === 'demo') return '<span class="sync demo">Demo · this phone only</span>';
-  if (saveError) return `<span class="sync error" title="${esc(saveError)}">Not saved: ${esc(saveError.replace('permission-denied', 'no permission'))}</span>`;
-  if (!navigator.onLine) return '<span class="sync offline">Offline · saved on phone</span>';
-  if (meta.pending) return '<span class="sync pending">Syncing…</span>';
-  if (meta.fromCache) return '<span class="sync offline">Saved on phone</span>';
-  return '<span class="sync">Synced ✓</span>';
-}
-
-function header() {
+/* ---------------- screens ---------------- */
+function tallies() {
   const total = totalDucks();
-  const tallies = memberList().map((m) => `<span class="tally" style="background:${m.soft};color:${m.ink}"><span class="mini">${duck('#FFC93C', 'none')}</span>${esc(m.name)} ${Math.max(0, S.ducks[m.key] || 0)}</span>`).join('');
-  return `<header class="top">
-    <div class="brand"><span class="logo">${duck('#FFC93C', 'foam')}</span>
-      <div><h1>Scrubber Duckies</h1><p>${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</p></div>
-      ${syncBadge()}</div>
-    <div class="tallies">${tallies}<span class="tally level">${esc(levelOf(total).name)}</span></div>
-  </header>`;
+  const t = memberList().map((m) => `<span class="tally" style="background:${m.soft};color:${m.ink}"><span class="mini">${duck('#FFC93C', 'none')}</span>${esc(m.name)} ${Math.max(0, S.ducks[m.key] || 0)}</span>`).join('');
+  return `<div class="tallies">${t}<span class="tally level">${esc(levelOf(total).name)}</span></div>`;
 }
 
-function jobRow(job, opts = {}) {
+function jobRow(job) {
   const st = status(job);
   const p = st.done && st.last ? person(st.last.by) : null;
   let sub;
@@ -784,6 +438,7 @@ function monthView() {
   return `<section><div class="intro"><h2>Monthly checks</h2><p>Not every month, but here’s how long it’s been. Each one unlocks its own rare duck, and earns double duckies if it’s been more than 45 days.</p></div>${rows}</section>`;
 }
 
+/** The top of the Pond tab. core/ adds Your house, Notifications, Admin, Backup and Sign out below it. */
 function pondView() {
   const total = totalDucks();
   const lvl = levelOf(total), nxt = nextLevel(total);
@@ -811,33 +466,28 @@ function pondView() {
       <button class="btn t-weekly" data-action="demo" data-tier="weekly">Weekly · bubble party</button>
       <button class="btn t-fort" data-action="demo" data-tier="fort">Fortnightly · golden</button>
       <button class="btn t-month" data-action="demo" data-tier="monthly">Monthly · fireworks</button></div></div>
-    <div class="card settings">
+    <section><div class="card settings">
       <button class="row" data-action="sound"><span class="main">Sounds and buzzes</span><span class="toggle ${ui.sound ? 'on' : ''}" aria-hidden="true"><i></i></span></button>
       <button class="row" data-action="manage"><span class="main">Manage jobs</span><span class="chev">›</span></button>
-      <button class="row" data-action="notify"><span class="main">Notifications <small>${pushOnHere() ? 'On for this phone' : 'Off'}</small></span><span class="chev">›</span></button>
-      <button class="row" data-action="house"><span class="main">Your house <small>${esc(S.name || '')} · ${plural(memberList().length, 'person').replace('persons', 'people')}</small></span><span class="chev">›</span></button>
-      ${isAdminUser ? '<button class="row" data-action="admin"><span class="main">Admin <small>Invite codes and the starter job list</small></span><span class="chev">›</span></button>' : ''}
-      <button class="row" data-action="backup"><span class="main">Download a backup</span><span class="chev">›</span></button>
-      <button class="row" data-action="sign-out"><span class="main">Sign out <small>${esc(me?.email || '')}</small></span><span class="chev">›</span></button>
-    </div>`;
+    </div></section>`;
 }
 
-function sheetHTML() {
-  const s = ui.sheet; if (!s) return '';
-  let body = '';
-  if (s.type === 'undo') {
+/* ---------------- sheets ---------------- */
+const sheets = {
+  undo(s) {
     const e = S.log[s.eid]; const j = e && S.jobs[e.job];
-    if (!e || !j) { ui.sheet = null; return ''; }
+    if (!e || !j) return '<p>That’s already been undone.</p>';
     const p = person(e.by), st = status({ id: e.job, ...j });
     const period = j.freq === 'daily' ? 'today' : j.days?.length ? 'for this collection' : 'this week';
     const times = st.count > 1 ? `Done ${st.count} times ${period}. The latest was by ${esc(p.name)}, ${esc(when(e.at))}, earning ${duckies(e.pts)}.` : `Done by ${esc(p.name)}, ${esc(when(e.at))}. That earned ${duckies(e.pts)}.`;
-    body = `<h2>${esc(j.name)}</h2><p>${times}</p>
+    return `<h2>${esc(j.name)}</h2><p>${times}</p>
       ${j.freq !== 'oneoff' ? `<button class="btn dark" data-action="again" data-id="${esc(e.job)}">Done it again ${j.freq === 'daily' || j.freq === 'weekly' ? '' : 'today '}(${duckies(ptsOf(j))})</button>` : ''}
       <button class="btn danger" data-action="undo" data-eid="${esc(s.eid)}">Undo ${st.count > 1 ? 'the latest one' : 'it'} (take back ${e.pts})</button>
       <button class="btn ghost" data-action="close-sheet">Cancel</button>`;
-  } else if (s.type === 'oneoff') {
+  },
+  oneoff(s) {
     const p = s.pts;
-    body = `<h2>Add a one-off job</h2><p>It sits at the top of Today until one of you does it.</p>
+    return `<h2>Add a one-off job</h2><p>It sits at the top of Today until one of you does it.</p>
       <form class="add-job" data-action="save-oneoff">
         <label class="sr" for="oo-name">Job</label><input id="oo-name" class="field" name="name" placeholder="e.g. Clear out the garage" maxlength="80" required autocomplete="off">
         <div class="pts-row"><span class="mini-duck">${duck('#FFC93C', 'none')}</span><span class="pts-label">Duckies</span>
@@ -848,71 +498,8 @@ function sheetHTML() {
           </span></div>
         <button class="btn dark">Add to Today</button></form>
       <button class="btn ghost" data-action="close-sheet">Cancel</button>`;
-  } else if (s.type === 'house') {
-    const members = memberList();
-    const pending = Object.values(S.pendingInvites || {}).sort((a, b) => a.at - b.at);
-    body = `<h2>Your house</h2>
-      <label class="fl" for="house-name">House name</label>
-      <input id="house-name" class="field" data-action="rename-house" value="${esc(S.name || '')}" autocomplete="off" maxlength="60">
-      <h3>People</h3>
-      ${members.map((m) => `<div class="member"><span class="avatar" style="background:${m.soft};color:${m.ink}">${esc(m.name.charAt(0).toUpperCase())}</span>
-        <span class="main"><b>${esc(m.name)}</b><small>${esc(m.email || '')}</small></span>
-        ${m.email === me.email ? '<span class="you">You</span>' : `<button class="link danger" data-action="remove-member" data-email="${esc(m.email)}">Remove</button>`}</div>`).join('')}
-      <form class="add-job" data-action="invite"><h3>Invite someone to this house</h3>
-        <label class="sr" for="invite-email">Their email</label><input id="invite-email" class="field" type="email" name="email" placeholder="Their Gmail address" autocomplete="off" autocapitalize="none" required>
-        <button class="btn dark">Send invite</button>
-        <p class="hint">They open the app, sign in with that address and join with one tap. They’ll see all of this house’s jobs and duckies.</p></form>
-      ${pending.map((p) => `<div class="member"><span class="main"><b>${esc(p.email)}</b><small>Invited, not joined yet</small></span><button class="link" data-action="copy-invite-msg" data-email="${esc(p.email)}">Copy message</button><button class="link danger" data-action="cancel-invite" data-email="${esc(p.email)}">Cancel</button></div>`).join('')}
-      <button class="btn danger" data-action="leave-house">Leave this house</button>
-      <button class="btn ghost" data-action="close-sheet">Done</button>`;
-  } else if (s.type === 'admin') {
-    const a = adminData;
-    const fmt = (t) => t ? new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
-    body = !a ? '<h2>Admin</h2><p>Loading…</p>' : `<h2>Admin</h2><p>Only you can see this.</p>
-      <h3>Invite codes for new houses</h3>
-      <p>Each code lets one person set up their own private house. They won’t see yours.</p>
-      ${a.codes.length ? a.codes.map((c) => `<div class="member code ${c.usedBy ? 'used' : ''}"><span class="main"><b>${esc(c.code)}</b><small>${c.usedBy ? `Used by ${esc(c.usedByName || 'a house')} · ${fmt(c.usedAt)}` : 'Not used yet'}</small></span>
-        ${c.usedBy ? '' : `<button class="link" data-action="copy-code-msg" data-code="${esc(c.code)}">Copy invite message</button><button class="link danger" data-action="del-code" data-code="${esc(c.code)}" aria-label="Delete code ${esc(c.code)}">Delete</button>`}</div>`).join('') : '<p class="hint">No codes yet.</p>'}
-      <button class="btn dark" data-action="new-code">Make a new invite code</button>
-      <h3>Starter job list</h3>
-      <p>New houses can start with a copy of your jobs and duckie scores. They never see your ticks, duckies or one-offs, and set bin days aren’t copied.</p>
-      <p class="hint">${a.starter ? `Last updated ${fmt(a.starter.updatedAt)} · ${a.starter.jobCount} jobs` : 'Not shared yet: new houses get the original Scrubber Duckies list.'}</p>
-      <button class="btn secondary" data-action="publish-starter">${a.starter ? 'Update it from my jobs' : 'Share my jobs as the starter list'}</button>
-      <h3>Houses</h3>
-      <p class="hint">${a.houses.map((h) => `${esc(h.name)}${h.id === hid ? ' (yours)' : ''} · ${plural(h.count, 'person').replace('persons', 'people')}`).join('<br>')}</p>
-      <button class="btn ghost" data-action="close-sheet">Done</button>`;
-  } else if (s.type === 'notify') {
-    const prefs = { ...PUSH_DEFAULTS, ...(ui.pushPrefs || {}) };
-    const sw = (k, label, hint) => `<button class="row" data-action="push-pref" data-k="${k}" aria-pressed="${!!prefs[k]}"><span class="main">${label}<small>${hint}</small></span><span class="toggle ${prefs[k] ? 'on' : ''}" aria-hidden="true"><i></i></span></button>`;
-    const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
-    const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
-    let inner;
-    if (store.kind === 'demo' || !store.pushAvailable?.()) inner = '<p>Notifications aren’t set up for this app yet.</p>';
-    else if (!('Notification' in window) || !('serviceWorker' in navigator)) {
-      inner = iphone && !standalone
-        ? '<p>iPhones only allow notifications from the home-screen app. Open Scrubber Duckies from its icon on your home screen (Share → Add to Home Screen if it isn’t there yet), then come back here.</p>'
-        : '<p>This browser can’t show notifications. Try the home-screen app, or Chrome.</p>';
-    } else if (Notification.permission === 'denied') {
-      inner = `<p>Notifications are blocked for this app. Turn them on in your phone’s ${iphone ? 'Settings → Notifications → Scrubber Duckies' : 'settings for this app or site'}, then come back here.</p>`;
-    } else if (!pushOnHere()) {
-      inner = `<p>Get a notification on this phone when someone else in ${esc(S.name || 'your house')} ticks a job off, adds a one-off, unlocks a rare duck, or when the house goes up a level.</p>
-        <button class="btn dark" data-action="push-on" ${ui.pushBusy ? 'disabled' : ''}>${ui.pushBusy ? 'Turning on…' : 'Turn on notifications'}</button>
-        ${ui.pushError ? `<p class="err">${esc(ui.pushError)}</p>` : ''}`;
-    } else {
-      inner = `<p>On for this phone. Notify me when…</p>
-        <div class="card settings">${sw('jobs', 'Someone ticks a job off', 'Including Clean Sweeps')}${sw('oneoffs', 'Someone adds a one-off job', '')}${sw('ducks', 'A rare duck is unlocked', 'Monthly jobs')}${sw('levels', 'The house goes up a level', 'Including when you did it')}</div>
-        <button class="btn secondary" data-action="push-test">Show a test notification</button>
-        <button class="btn danger" data-action="push-off">Turn off on this phone</button>`;
-    }
-    body = `<h2>Notifications</h2>${inner}<p class="hint">You won’t be notified about your own jobs. Each phone is set up separately.</p>
-      <button class="btn ghost" data-action="close-sheet">Done</button>`;
-  } else if (s.type === 'copy') {
-    body = `<h2>Copy this message</h2><p>Your phone didn’t let the app copy it, so press and hold the text below, choose Select All, then Copy.</p>
-      <label class="sr" for="copy-text">Invite message</label><textarea id="copy-text" class="field copy-text" readonly rows="12">${esc(s.text)}</textarea>
-      <button class="btn ghost" data-action="${s.back ? 'confirm-back' : 'close-sheet'}">Done</button>`;
-  } else if (s.type === 'confirm') {
-    body = `<h2>${esc(s.title)}</h2><p>${esc(s.text)}</p><button class="btn danger" data-action="confirm-ok">${esc(s.ok)}</button><button class="btn ghost" data-action="${s.back ? 'confirm-back' : 'close-sheet'}">Cancel</button>`;
-  } else if (s.type === 'jobs') {
+  },
+  jobs() {
     const card = (j, freq) => {
       const p = ptsOf(j), custom = freq !== 'oneoff' && Number(j.pts) > 0 && Number(j.pts) !== defaultPts(freq);
       return `<div class="edit-card">
@@ -930,7 +517,7 @@ function sheetHTML() {
     const pendingOneoffs = jobsOf('oneoff').filter((j) => !status(j).done);
     const groups = (pendingOneoffs.length ? `<h3>One-offs still to do</h3>${pendingOneoffs.map((j) => card(j, 'oneoff')).join('')}` : '')
       + Object.entries(FREQS).map(([freq, f]) => `<h3>${f.label}</h3>${jobsOf(freq).map((j) => card(j, freq)).join('')}`).join('');
-    body = `<h2>Manage jobs</h2><p>Rename a job by typing over it, change how often it happens, and set how many duckies it’s worth. Weekly jobs can be set to particular days, like bin days. Removing a job keeps the duckies already earned.</p>${groups}
+    return `<h2>Manage jobs</h2><p>Rename a job by typing over it, change how often it happens, and set how many duckies it’s worth. Weekly jobs can be set to particular days, like bin days. Removing a job keeps the duckies already earned.</p>${groups}
       <form class="add-job" data-action="add-job"><h3>Add a job</h3>
         <label class="sr" for="new-job">New job</label><input id="new-job" class="field" name="name" placeholder="e.g. Hoover the stairs" required>
         <div class="edit-row">
@@ -939,149 +526,11 @@ function sheetHTML() {
         </div>
         <button class="btn dark">Add job</button></form>
       <button class="btn ghost" data-action="close-sheet">Done</button>`;
-  }
-  // Only animate when a sheet first opens, not every time it's redrawn (e.g. tapping + or −)
-  const enter = ui.sheetEnter ? ' enter' : '';
-  ui.sheetEnter = false;
-  return `<div class="sheet-bg${enter}" data-action="sheet-bg"><div class="sheet" role="dialog" aria-modal="true">${body}</div></div>`;
-}
+  },
+};
 
-/* ---------------- not in a house yet ---------------- */
-function renderOnboarding() {
-  tabbar.hidden = true; sheetEl.innerHTML = sheetHTML();
-  const o = onboarding;
-  const logo = `<span class="logo-big bob">${duck('#FFC93C', 'foam')}</span>`;
-  const signedInAs = `<p>Signed in as ${esc(me?.email)}</p>`;
-  const signOut = '<button class="btn ghost" data-action="sign-out-now">Sign out</button>';
-  let html;
-  if (o.screen === 'loading') html = '<div class="splash"><div class="spinner"></div><p>Finding your house…</p></div>';
-  else if (o.screen === 'error') {
-    html = `<div class="signin">${logo}<h1>Can’t reach the app</h1>
-      <p>${navigator.onLine ? `Something went wrong (${esc(o.msg)}).` : 'Your phone is offline. The first time you sign in, it needs signal to find your house.'}</p>
-      <button class="btn dark" data-action="retry-house">Try again</button>${signOut}</div>`;
-  } else if (o.screen === 'verify') {
-    html = `<div class="signin">${logo}<h1>Check your email</h1>
-      <p>We sent a link to <b>${esc(me?.email)}</b>. Tap it, then come back here.</p>
-      <button class="btn dark" data-action="check-verified">I’ve tapped the link</button>
-      <button class="btn ghost" data-action="resend">Send it again</button>${signOut}</div>`;
-  } else if (o.screen === 'invited') {
-    const inv = o.invite;
-    html = `<div class="signin">${logo}<h1>You’re invited!</h1>${signedInAs}
-      <div class="card pad onb-card"><small>${esc(inv.invitedBy || 'Someone')} added you to</small><b class="house-name">${esc(inv.homeName)}</b>
-        <p>You’ll share the same jobs, ticks and duckie pond.</p>
-        <button class="btn dark" data-action="join-house" ${o.busy ? 'disabled' : ''}>${o.busy ? 'Joining…' : `Join ${esc(inv.homeName)}`}</button>
-        ${o.error ? `<p class="err">${esc(o.error)}</p>` : ''}</div>
-      <button class="btn ghost" data-action="decline-invite">Not for me, decline</button>${signOut}</div>`;
-  } else if (o.screen === 'create') {
-    const st = o.starter;
-    const radio = (id, title, desc, on) => `<label class="choice ${on ? 'on' : ''}" for="start-${id}"><input type="radio" name="start" id="start-${id}" value="${id}" ${on ? 'checked' : ''}><span><b>${title}</b><small>${desc}</small></span></label>`;
-    html = `<form class="signin left" data-action="create-house">
-      <button type="button" class="back" data-action="onb-welcome">‹ Back</button>
-      <h1>Set up your house</h1>
-      <label class="fl" for="house-new-name">House name</label>
-      <input class="field" id="house-new-name" name="name" placeholder="e.g. Sam’s flat" autocomplete="off" maxlength="60" value="${esc(o.name || '')}" required>
-      ${isAdminUser ? '' : `<label class="fl" for="house-code">Invite code</label>
-      <input class="field code" id="house-code" name="code" placeholder="e.g. DUCK-7K2Q9" autocomplete="off" autocapitalize="characters" value="${esc(o.code || '')}" required>
-      <p class="hint">Will gives you this. Each code works once.</p>`}
-      <p class="fl">Start with</p>
-      ${radio('starter', 'A ready-made job list', `${st?.jobCount || 29} everyday house jobs (dishwasher, laundry, bins, cleaning and monthly checks) with duckie scores. Rename, change or delete any of them.`, o.start !== 'blank')}
-      ${radio('blank', 'An empty list', 'Add your own jobs from scratch.', o.start === 'blank')}
-      <p class="hint">This is your own private house: nobody else sees your jobs or duckies unless you invite them.</p>
-      ${o.error ? `<p class="err">${esc(o.error)}</p>` : ''}
-      <button class="btn dark" ${o.busy ? 'disabled' : ''}>${o.busy ? 'Setting up…' : 'Create my house'}</button>
-    </form>`;
-  } else {
-    html = `<div class="signin">${logo}<h1>Welcome to Scrubber Duckies</h1>${signedInAs}
-      <div class="card pad onb-card"><h3>Start your own house</h3>
-        <p>Your own jobs and duckies, for just you or shared with the people you live with.${isAdminUser ? '' : ' You’ll need an invite code from Will.'}</p>
-        <button class="btn dark" data-action="onb-create">Set up a house</button></div>
-      <div class="card pad onb-card"><h3>Joining someone’s house?</h3>
-        <p>Ask them to invite <b>${esc(me?.email)}</b> from Pond → Your house, then tap below.</p>
-        <button class="btn secondary" data-action="check-invite" ${o.checking ? 'disabled' : ''}>${o.checking ? 'Checking…' : 'Check for my invite'}</button>
-        ${o.noInvite ? '<p class="hint">No invite yet for this email address.</p>' : ''}</div>
-      ${signOut}</div>`;
-  }
-  app.innerHTML = html;
-}
-
-function render() {
-  if (onboarding) return renderOnboarding();
-  if (!S) return;
-  // Keep focus, typed text and caret across re-renders (e.g. when the other phone syncs a change)
-  const a = document.activeElement;
-  const keep = a && a.id && a.matches('input') ? { id: a.id, value: a.value, s: a.selectionStart, e: a.selectionEnd } : null;
-  const scrollTop = sheetEl.querySelector('.sheet')?.scrollTop;
-  tabbar.hidden = false;
-  for (const b of tabbar.querySelectorAll('button')) b.setAttribute('aria-current', b.dataset.tab === ui.tab ? 'page' : 'false');
-  const view = { today: todayView, week: weekView, month: monthView, pond: pondView }[ui.tab] || todayView;
-  app.innerHTML = header() + `<main class="view">${view()}</main>`;
-  sheetEl.innerHTML = sheetHTML();
-  if (scrollTop != null && sheetEl.querySelector('.sheet')) sheetEl.querySelector('.sheet').scrollTop = scrollTop;
-  if (keep) {
-    const el = document.getElementById(keep.id);
-    if (el) { el.value = keep.value; el.focus(); try { el.setSelectionRange(keep.s, keep.e); } catch {} }
-  }
-}
-
-/* ---------------- sign-in screens ---------------- */
-const googleG = '<svg width="20" height="20" viewBox="0 0 48 48" style="background:#fff;border-radius:50%;padding:2px"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.7 13.3l7.9 6.1C12.5 13.6 17.8 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.7c4.3-4 6.9-9.9 6.9-17.1z"/><path fill="#FBBC05" d="M10.6 28.6A14.6 14.6 0 0 1 9.5 24c0-1.6.3-3.2.8-4.6l-7.9-6.1A24 24 0 0 0 0 24c0 3.9.9 7.5 2.7 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.7c-2.1 1.4-4.8 2.3-8.5 2.3-6.2 0-11.5-4.1-13.4-9.8l-7.9 6.1C6.6 42.6 14.6 48 24 48z"/></svg>';
-function renderSignIn(msg = '', mode = 'in') {
-  tabbar.hidden = true; sheetEl.innerHTML = '';
-  app.innerHTML = `<form class="signin" data-action="${mode === 'up' ? 'sign-up' : 'sign-in'}">
-    <span class="logo-big bob">${duck('#FFC93C', 'foam')}</span>
-    <h1>Scrubber Duckies</h1>
-    <p>${mode === 'up' ? 'Create an account with your email address. You’ll get an email to confirm it.' : 'Sign in once on each phone. It stays signed in, even offline.'}</p>
-    ${mode === 'in' ? `<button type="button" class="btn primary" data-action="google">${googleG}Continue with Google</button>
-    <p class="note">or use email and password</p>` : ''}
-    <label class="sr" for="si-email">Email</label><input id="si-email" class="field" type="email" name="email" placeholder="Email" autocomplete="username" required>
-    <label class="sr" for="si-pass">Password</label><input id="si-pass" class="field" type="password" name="password" placeholder="Password" autocomplete="${mode === 'up' ? 'new-password' : 'current-password'}" minlength="6" required>
-    <div class="err">${esc(msg)}</div>
-    <button class="btn dark">${mode === 'up' ? 'Create account' : 'Sign in'}</button>
-    <button type="button" class="btn ghost" data-action="${mode === 'up' ? 'show-sign-in' : 'show-sign-up'}">${mode === 'up' ? 'I already have an account' : 'First time with email? Create an account'}</button>
-    ${mode === 'in' ? '<button type="button" class="btn ghost" data-action="forgot">Forgot password</button>' : ''}
-  </form>`;
-}
-function renderMessage(title, text, buttons) {
-  tabbar.hidden = true; sheetEl.innerHTML = '';
-  app.innerHTML = `<div class="signin"><span class="logo-big">${duck(LOCKED, 'none')}</span><h1>${title}</h1><p>${text}</p>${buttons}</div>`;
-}
-function friendlyAuth(e) {
-  const c = e?.code || '';
-  if (c.includes('popup-closed') || c.includes('cancelled-popup')) return '';
-  if (c.includes('wrong-password') || c.includes('invalid-credential') || c.includes('user-not-found')) return 'That email and password don’t match.';
-  if (c.includes('email-already-in-use')) return 'That email already has an account. Sign in instead.';
-  if (c.includes('weak-password')) return 'Use a password of at least 6 characters.';
-  if (c.includes('network')) return 'No signal. Signing in needs signal the first time.';
-  if (c.includes('popup-blocked')) return 'The sign-in window was blocked. Try again, or use email and password.';
-  return e?.message || 'Something went wrong. Try again.';
-}
-
-/* ---------------- actions ---------------- */
-let confirmFn = null;
-function openSheet(s) { const fresh = !ui.sheet; ui.sheet = s; ui.sheetEnter = fresh; sheetEl.innerHTML = sheetHTML(); }
-function closeSheet() { ui.sheet = null; confirmFn = null; sheetEl.innerHTML = ''; }
-const PUSH_DEFAULTS = { jobs: true, oneoffs: true, ducks: true, levels: true };
-const pushOnHere = () => !!(me && ls.get(`sd.push:${me.uid}`)) && typeof Notification !== 'undefined' && Notification.permission === 'granted';
-/** The app's own address, wherever it's hosted */
-const appLink = () => location.origin + location.pathname.replace(/index\.html$/, '');
-/** Copy to the clipboard; if the phone won't allow it, show the text so it can be copied by hand */
-async function copyText(text, done) {
-  try { await navigator.clipboard.writeText(text); toast(done, 3000); }
-  catch { openSheet({ type: 'copy', text, back: ui.sheet && ui.sheet.type !== 'copy' ? { ...ui.sheet } : null }); }
-}
-function openConfirm(title, text, ok, fn, back = null) {
-  ui.sheet = { type: 'confirm', title, text, ok, back };
-  confirmFn = fn;
-  if (!sheetEl.innerHTML) ui.sheetEnter = true;
-  sheetEl.innerHTML = sheetHTML();
-}
-function readCreateForm() {
-  const f = document.querySelector('form[data-action=create-house]'); if (!f) return {};
-  return { name: f.querySelector('[name=name]')?.value || '', code: f.querySelector('[name=code]')?.value || '', start: f.querySelector('input[name=start]:checked')?.value || 'starter' };
-}
-
-const click = {
-  tab(el) { ui.tab = el.dataset.tab; ls.set('sd.tab', ui.tab); closeSheet(); render(); scrollTo(0, 0); },
+/* ---------------- buttons and forms ---------------- */
+const actions = {
   job(el) {
     const id = el.dataset.id, job = { id, ...S.jobs[id] };
     const st = status(job);
@@ -1091,64 +540,30 @@ const click = {
   do(el) { complete(el.dataset.id); },
   again(el) { closeSheet(); complete(el.dataset.id); },
   undo(el) { const eid = el.dataset.eid; closeSheet(); undo(eid); },
-  'close-sheet'() { closeSheet(); },
-  'confirm-back'() { const back = ui.sheet?.back; closeSheet(); if (back) openSheet(back); },
-  'sheet-bg'(el, ev) { if (ev.target === el) closeSheet(); },
-  'confirm-ok'() { const fn = confirmFn, back = ui.sheet?.back; closeSheet(); if (back) openSheet(back); fn?.(); },
   'close-cel'() { closeCel(); },
   demo(el) {
-    const by = person(me.key).name;
+    const by = person(me().key).name;
     const t = el.dataset.tier;
     if (t === 'daily') celebrate('daily', { title: 'Squeaky clean!', sub: `Dishwasher · ${by}`, pts: 1 });
     if (t === 'weekly') celebrate('weekly', { title: 'Splendid splash!', sub: `Clean bathroom done by ${by}`, pts: 3 });
     if (t === 'fort') celebrate('fort', { title: 'Golden Duck!', sub: `Clean office done by ${by}`, pts: 5 });
     if (t === 'monthly') celebrate('monthly', { kicker: 'PREVIEW', title: 'Captain Suds', sub: `Clean dishwasher · ${by}`, pts: 10, duck: { color: '#FFC93C', hat: 'captain' } });
   },
-  sound() { ui.sound = !ui.sound; ls.set('sd.sound', ui.sound ? '1' : '0'); render(); if (ui.sound) squeak(1); },
+  sound() { ui.sound = !ui.sound; ls.set('sound', ui.sound ? '1' : '0'); render(); if (ui.sound) squeak(1); },
   manage() { openSheet({ type: 'jobs' }); },
-  async notify() {
-    ui.pushError = null;
-    openSheet({ type: 'notify' });
-    if (pushOnHere()) { const p = await store.pushPrefs?.(); if (p) { ui.pushPrefs = p; if (ui.sheet?.type === 'notify') sheetEl.innerHTML = sheetHTML(); } }
-  },
-  async 'push-on'() {
-    // Ask straight away, inside the tap: iPhones only allow the question in direct response to one
-    let perm;
-    try { perm = await Notification.requestPermission(); } catch { perm = Notification.permission; }
-    if (perm !== 'granted') { ui.pushError = perm === 'denied' ? 'Notifications were blocked. You can allow them in your phone’s settings.' : 'Notifications weren’t allowed.'; return openSheet({ type: 'notify' }); }
-    ui.pushBusy = true; ui.pushError = null; openSheet({ type: 'notify' });
-    try {
-      ui.pushPrefs = { ...PUSH_DEFAULTS, ...(ui.pushPrefs || {}) };
-      const token = await store.enablePush(ui.pushPrefs);
-      ls.set(`sd.push:${me.uid}`, token);
-      toast('Notifications on 🦆');
-    } catch (e) { console.error(e); ui.pushError = e.friendly || `Couldn’t turn them on: ${e.code || e.message}`; }
-    ui.pushBusy = false; render();
-  },
-  async 'push-off'() {
-    const token = ls.get(`sd.push:${me.uid}`);
-    try { localStorage.removeItem(`sd.push:${me.uid}`); } catch {}
-    await store.disablePush?.(token);
-    toast('Notifications off for this phone'); render();
-  },
-  'push-pref'(el) {
-    const k = el.dataset.k;
-    ui.pushPrefs = { ...PUSH_DEFAULTS, ...(ui.pushPrefs || {}), [k]: !({ ...PUSH_DEFAULTS, ...(ui.pushPrefs || {}) })[k] };
-    sheetEl.innerHTML = sheetHTML();
-    store.setPushPrefs?.(ui.pushPrefs).catch(() => toast('Couldn’t save that. Check your signal.'));
-  },
-  async 'push-test'() {
-    try {
-      const reg = await navigator.serviceWorker.ready;
-      await reg.showNotification('🦆 Quack! Notifications work', { body: 'This is how jobs from the rest of the house will appear.', icon: 'icons/icon-192.png', badge: 'icons/icon-192.png', tag: 'test' });
-    } catch (e) { toast(`Couldn’t show one: ${esc(e.message)}`); }
-  },
   'add-oneoff'() { openSheet({ type: 'oneoff', pts: ONEOFF_PTS }); setTimeout(() => document.getElementById('oo-name')?.focus(), 50); },
   'oo-pts'(el) {
     const name = document.getElementById('oo-name')?.value || '';
-    ui.sheet.pts = Math.min(50, Math.max(1, ui.sheet.pts + Number(el.dataset.delta)));
-    sheetEl.innerHTML = sheetHTML();
+    ctx.ui.sheet.pts = Math.min(50, Math.max(1, ctx.ui.sheet.pts + Number(el.dataset.delta)));
+    refreshSheet();
     document.getElementById('oo-name').value = name;
+  },
+  'save-oneoff'(form, ev, f) {
+    const name = f.name.trim(); if (!name) return;
+    const id = `o-${Date.now().toString(36)}${rid().slice(0, 6)}`;
+    update({ [`jobs.${id}`]: { name, freq: 'oneoff', pts: ctx.ui.sheet?.pts || ONEOFF_PTS, by: me().key, created: Date.now(), order: Date.now() } });
+    closeSheet();
+    toast(`Added ${esc(name)} to Today`);
   },
   pts(el) {
     const id = el.dataset.id, job = S.jobs[id]; if (!job) return;
@@ -1164,207 +579,43 @@ const click = {
   },
   'del-job'(el) {
     const id = el.dataset.id, name = S.jobs[id]?.name;
-    openConfirm(`Remove “${name}”?`, 'It comes off the lists. Duckies already earned are kept.', 'Remove job', () => { update({ [`jobs.${id}`]: DEL }); toast(`Removed ${esc(name)}`); }, { type: 'jobs' });
+    openConfirm(`Remove “${name}”?`, 'It comes off the lists. Duckies already earned are kept.', 'Remove job', () => { update({ [`jobs.${id}`]: DEL }); toast(`Removed ${esc(name)}`); }, { back: { type: 'jobs' } });
   },
-  backup() {
-    const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = `scrubber-duckies-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  },
-  'sign-out'() { openConfirm('Sign out?', 'You’ll need signal to sign back in.', 'Sign out', () => click['sign-out-now']()); },
-  /* -- your house -- */
-  house() { openSheet({ type: 'house' }); },
-  'remove-member'(el) {
-    const who = el.dataset.email, name = S.members?.[keyOf(who)]?.name || who;
-    openConfirm(`Remove ${name}?`, 'They’ll stop seeing this house’s jobs and duckies. Their duckies stay in the pond. You can invite them again later.', 'Remove', () => {
-      store.removeMember(who).then(() => toast(`${esc(name)} removed`)).catch((e) => toast(`Couldn’t remove: ${esc(e.code || e.message)}`));
-    }, { type: 'house' });
-  },
-  'leave-house'() {
-    const last = (S.memberEmails || []).length <= 1;
-    openConfirm('Leave this house?', last ? 'You’re the only person in it, so the house and all its jobs and duckies will be deleted.' : 'You’ll stop seeing this house’s jobs and duckies. Someone can invite you back.', last ? 'Leave and delete' : 'Leave', async () => {
-      unsub?.(); unsub = null;   // stop listening first, so leaving doesn't look like being removed
-      try { await store.removeMember(me.email); } catch (e) { startData(); return toast(`Couldn’t leave: ${esc(e.code || e.message)}`); }
-      leaveHouseLocally(); resolveHouse();
-    });
-  },
-  async 'cancel-invite'(el) { try { await store.cancelInvite(el.dataset.email); toast('Invite cancelled'); } catch (e) { toast(`Couldn’t cancel: ${esc(e.code || e.message)}`); } },
-  /* -- admin -- */
-  admin() { openSheet({ type: 'admin' }); loadAdmin(); },
-  async 'new-code'() {
-    try { const code = await store.newCode(); await loadAdmin(); toast(`New code: ${esc(code)}`); } catch (e) { toast(`Couldn’t make a code: ${esc(e.code || e.message)}`); }
-  },
-  'copy-code-msg'(el) {
-    const code = el.dataset.code;
-    copyText(`🦆 You're invited to Scrubber Duckies, an app for keeping on top of house jobs (with a rubber duckie for every job done)!
-
-1. Open this link in your browser: ${appLink()}
-2. Sign in with Google, or with an email and password
-3. Tap "Set up a house" and enter your code: ${code}
-4. Choose the ready-made job list or start empty
-5. Add it to your home screen (Share → Add to Home Screen) and it will look and behave just like an installed app
-
-The code works once. If Google sign-in won't work, copy the link straight into Safari or Chrome rather than opening it from here.`, 'Invite message copied. Paste it into WhatsApp or an email.');
-  },
-  'copy-invite-msg'(el) {
-    const email = el.dataset.email;
-    copyText(`🦆 I've added you to ${S.name || 'our house'} on Scrubber Duckies, our house jobs app!
-
-1. Open this link in your browser: ${appLink()}
-2. Sign in with Google using ${email}
-3. Tap "Join ${S.name || 'the house'}"
-4. Add it to your home screen (Share → Add to Home Screen) and it will look and behave just like an installed app
-
-If Google sign-in won't work, copy the link straight into Safari or Chrome rather than opening it from here.`, 'Invite message copied. Paste it into WhatsApp or an email.');
-  },
-  async 'copy-code'(el) {
-    const code = el.dataset.code;
-    try { await navigator.clipboard.writeText(code); toast(`${esc(code)} copied`); } catch { toast(esc(code)); }
-  },
-  'del-code'(el) {
-    openConfirm(`Delete ${el.dataset.code}?`, 'Nobody will be able to use this code.', 'Delete', async () => { await store.deleteCode(el.dataset.code).catch(() => {}); loadAdmin(); }, { type: 'admin' });
-  },
-  'publish-starter'() {
-    const n = Object.values(S.jobs).filter((j) => j.freq !== 'oneoff').length;
-    openConfirm('Share your job list?', `New houses will be able to start with your ${n} jobs and their duckie scores. Houses already set up aren’t affected.`, 'Share job list', async () => {
-      try { await store.publishStarter(S.jobs); toast('Starter job list updated'); } catch (e) { toast(`Couldn’t share it: ${esc(e.code || e.message)}`); }
-      loadAdmin();
-    }, { type: 'admin' });
-  },
-  /* -- onboarding -- */
-  async 'onb-create'() {
-    onboarding = { screen: 'create', starter: null }; render();
-    try { const st = await store.starterInfo(); if (onboarding?.screen === 'create') { Object.assign(onboarding, readCreateForm(), { starter: st }); render(); } } catch { /* built-in list */ }
-  },
-  'onb-welcome'() { onboarding = { screen: 'welcome' }; render(); },
-  async 'check-invite'() {
-    onboarding = { screen: 'welcome', checking: true }; render();
-    try {
-      const inv = await store.getInvite();
-      onboarding = inv ? { screen: 'invited', invite: inv } : { screen: 'welcome', noInvite: true };
-    } catch { onboarding = { screen: 'welcome', noInvite: true }; }
-    render();
-  },
-  async 'join-house'() {
-    onboarding.busy = true; onboarding.error = null; render();
-    try { const name = onboarding.invite.homeName; ui.tab = 'today'; openHouse(await store.joinHouse(onboarding.invite)); toast(`Welcome to ${esc(name)}!`); }
-    catch (e) { onboarding.busy = false; onboarding.error = e.friendly || `Couldn’t join: ${e.code || e.message}`; render(); }
-  },
-  'decline-invite'() {
-    openConfirm('Decline this invite?', 'They can always invite you again.', 'Decline', async () => {
-      await store.declineInvite().catch(() => {}); onboarding = { screen: 'welcome' }; render();
-    });
-  },
-  'retry-house'() { resolveHouse(); },
-  async google() { try { await store.google(); } catch (e) { renderSignIn(friendlyAuth(e)); } },
-  'show-sign-up'() { renderSignIn('', 'up'); },
-  'show-sign-in'() { renderSignIn(''); },
-  async forgot() {
-    const email = app.querySelector('input[name=email]')?.value.trim();
-    if (!email) return renderSignIn('Type your email first, then tap Forgot password.');
-    try { await store.reset(email); toast('Password reset email sent'); } catch (e) { renderSignIn(friendlyAuth(e)); }
-  },
-  async 'check-verified'() { try { me = await store.reloadUser(); } catch {} if (me?.verified) resolveHouse(); else toast('Not verified yet. Check your email (and spam).'); },
-  async 'resend'() { try { await store.sendVerification(); toast('Sent again'); } catch (e) { toast(esc(friendlyAuth(e))); } },
-  'sign-out-now'() { closeSheet(); leaveHouseLocally(); onboarding = null; store.signOut(); },
-};
-
-document.addEventListener('click', (ev) => {
-  const el = ev.target.closest('[data-action]');
-  if (!el || el.tagName === 'FORM' || el.tagName === 'INPUT') return;
-  const fn = click[el.dataset.action];
-  if (fn) { ev.preventDefault(); fn(el, ev); }
-});
-document.addEventListener('change', (ev) => {
-  const el = ev.target;
-  if (el.dataset?.action === 'rename') {
-    const name = el.value.trim();
+  // Typed into a job's name, then left the box
+  rename(el, ev, value) {
+    const name = value.trim();
     if (name && name !== S.jobs[el.dataset.id]?.name) { update({ [`jobs.${el.dataset.id}.name`]: name }); toast('Renamed'); }
-  }
-  if (el.dataset?.action === 'rename-house') {
-    const name = el.value.trim();
-    if (name && name !== S.name) { update({ name }); toast('House renamed'); }
-  }
-  if (el.dataset?.action === 'refreq') {
-    const id = el.dataset.id, freq = el.value, job = S.jobs[id];
+  },
+  refreq(el, ev, freq) {
+    const id = el.dataset.id, job = S.jobs[id];
     if (!job || job.freq === freq) return;
     const ch = { [`jobs.${id}.freq`]: freq };
     if (Number(job.pts) === FREQS[freq].pts) ch[`jobs.${id}.pts`] = DEL;
     if (freq === 'monthly' && !job.duck) ch[`jobs.${id}.duck`] = spareDuck();
     update(ch);
     toast(`${esc(job.name)} is now ${FREQ_SHORT[freq].toLowerCase()}`);
-  }
-});
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && ['rename', 'rename-house'].includes(e.target.dataset?.action)) e.target.blur();
-  if (e.key === 'Escape') { if (celEl.innerHTML) closeCel(); else if (ui.sheet) closeSheet(); }
-});
-document.addEventListener('submit', async (ev) => {
-  const f = ev.target; ev.preventDefault();
-  const a = f.dataset.action;
-  if (a === 'create-house') {
-    Object.assign(onboarding, readCreateForm());
-    const name = onboarding.name.trim(), code = isAdminUser ? '' : onboarding.code.trim().toUpperCase().replace(/\s+/g, '');
+  },
+  'add-job'(form, ev, f) {
+    const name = f.name.trim(), freq = f.freq;
     if (!name) return;
-    onboarding.busy = true; onboarding.error = null; render();
-    try {
-      const id = await store.createHouse({ name, code, starter: onboarding.start !== 'blank' });
-      ui.tab = 'today'; openHouse(id); toast(`${esc(name)} is ready`);
-    } catch (e) { onboarding.busy = false; onboarding.error = e.friendly || `Couldn’t set it up: ${e.code || e.message}`; render(); }
-    return;
-  }
-  if (a === 'invite') {
-    const input = f.querySelector('[name=email]');
-    const to = input.value.trim().toLowerCase();
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return toast('That doesn’t look like an email address');
-    input.blur();
-    try { await store.invite(to); input.value = ''; toast(`Invite sent to ${esc(to)}`); }
-    catch (e) { toast(esc(e.friendly || `Couldn’t invite: ${e.code || e.message}`)); }
-    return;
-  }
-  if (a === 'save-oneoff') {
-    const name = f.querySelector('[name=name]').value.trim();
-    if (!name) return;
-    const id = `o-${Date.now().toString(36)}${rid()}`;
-    update({ [`jobs.${id}`]: { name, freq: 'oneoff', pts: ui.sheet?.pts || ONEOFF_PTS, by: me.key, created: Date.now(), order: Date.now() } });
-    closeSheet();
-    toast(`Added ${esc(name)} to Today`);
-    return;
-  }
-  if (a === 'add-job') {
-    const name = f.querySelector('[name=name]').value.trim(), freq = f.querySelector('[name=freq]').value;
-    if (!name) return;
-    const id = (() => { let base = `${freq[0]}-${slug(name)}`, k = base, n = 2; while (S.jobs[k]) k = `${base}-${n++}`; return k; })();
+    const id = (() => { const base = `${freq[0]}-${slug(name)}`; let k = base, n = 2; while (S.jobs[k]) k = `${base}-${n++}`; return k; })();
     const job = { name, freq, order: Math.max(0, ...Object.values(S.jobs).map((j) => j.order || 0)) + 1 };
-    const pts = Math.round(Number(f.querySelector('[name=pts]').value));
+    const pts = Math.round(Number(f.pts));
     if (pts >= 1 && pts <= 50 && pts !== FREQS[freq].pts) job.pts = pts;
     if (freq === 'monthly') job.duck = spareDuck();
     update({ [`jobs.${id}`]: job });
     toast(`Added ${esc(name)}`);
-    f.reset();
-    return;
-  }
-  const email = f.querySelector('[name=email]')?.value.trim(), password = f.querySelector('[name=password]')?.value;
-  try {
-    if (a === 'sign-in') await store.signIn(email, password);
-    if (a === 'sign-up') await store.signUp(email, password);
-  } catch (e) { renderSignIn(friendlyAuth(e), a === 'sign-up' ? 'up' : 'in'); }
-});
-addEventListener('online', () => S && render());
-addEventListener('offline', () => S && render());
-// Roll over at midnight / when the app comes back to the front
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S) render(); });
-setInterval(() => { if (S && !ui.sheet && document.visibilityState === 'visible') render(); }, 60_000);
+    form.reset();
+  },
+};
 
-/* ---------------- data ---------------- */
+/* ---------------- keeping the house tidy ---------------- */
 function noticeOthers() {
-  if (!S) return;
   const fresh = [];
   for (const [eid, e] of Object.entries(S.log)) {
     if (seenLog.has(eid)) continue;
     seenLog.add(eid);
-    if (e.by !== me.key && Date.now() - e.at < 30 * 60_000) fresh.push(e);
+    if (e.by !== me().key && Date.now() - e.at < 30 * 60_000) fresh.push(e);
   }
   if (fresh.length) {
     const e = fresh.sort((a, b) => b.at - a.at)[0];
@@ -1374,7 +625,7 @@ function noticeOthers() {
 }
 /** Keeps the document small: log entries over 120 days old go, except each job's latest. */
 function prune() {
-  if (pruned || meta.fromCache) return;
+  if (pruned || ctx.meta.fromCache) return;
   pruned = true;
   const cutoff = Date.now() - 120 * 864e5;
   const latest = {};
@@ -1385,107 +636,64 @@ function prune() {
   for (const j of jobsOf('oneoff')) { const st = status(j); if (st.done && st.days > 7) ch[`jobs.${j.id}`] = DEL; }
   if (Object.keys(ch).length) update(ch);
 }
-async function loadAdmin() {
-  if (!isAdminUser) return;
-  try { adminData = await store.admin(); } catch (e) { console.warn('admin', e); }
-  if (ui.sheet?.type === 'admin') sheetEl.innerHTML = sheetHTML();
-}
-function leaveHouseLocally() {
-  unsub?.(); unsub = null; store?.close?.();
-  if (me) { try { localStorage.removeItem(`sd.hid:${me.uid}`); } catch {} }
-  hid = null; S = null; ui.sheet = null; closeCel();
-}
-function openHouse(id) {
-  hid = id; ls.set(`sd.hid:${me.uid}`, id);
-  if (ls.get(`sd.push:${me.uid}`)) store.syncPushHome?.(id);
-  onboarding = null; store.open(id); startData();
-}
-/** Find this person's house (or an invite to one) and open it. */
-async function resolveHouse() {
-  me = store.me();
-  if (!me) return;
-  if (!me.verified) { onboarding = { screen: 'verify' }; return render(); }
-  onboarding = { screen: 'loading' }; render();
-  isAdminUser = ls.get(`sd.admin:${me.uid}`) === '1';
-  store.isAdmin().then((v) => { isAdminUser = v; ls.set(`sd.admin:${me.uid}`, v ? '1' : '0'); render(); }).catch(() => {});
-  try {
-    const id = await store.findHouse();
-    if (id) return openHouse(id);
-    const inv = await store.getInvite().catch(() => null);
-    onboarding = inv ? { screen: 'invited', invite: inv } : { screen: 'welcome' };
-  } catch (e) {
-    console.error(e);
-    onboarding = { screen: 'error', msg: e.code || e.message };
-  }
-  render();
-}
-function startData() {
-  unsub?.();
-  seenLog = null; pruned = false;
-  let ensured = false;
-  app.innerHTML = '<div class="splash"><div class="spinner"></div><p>Filling the bath…</p></div>';
-  unsub = store.start((data, m) => {
-    meta = m;
-    if (!data && !m.fromCache) { leaveHouseLocally(); return resolveHouse(); }   // house deleted
-    if (!data) return;
-    S = normalize(data);
+
+/* ---------------- start ---------------- */
+startApp({
+  newData(person, { starter, wantsStarter }) {
+    return { jobs: wantsStarter ? (starter?.jobs || defaultJobs()) : {}, log: {}, ducks: { [person.key]: 0 }, unlocked: {} };
+  },
+  normalize(d) {
+    d.jobs ||= {}; d.log ||= {}; d.ducks ||= {}; d.unlocked ||= {};
+    return d;
+  },
+  onData(data, prev) {
+    if (!prev) { seenLog = null; pruned = false; ensured = false; }   // just opened (or switched) a house
+    S = data;
     if (!seenLog) seenLog = new Set(Object.keys(S.log));
     else noticeOthers();
-    // Keep my name and an entry in the duck tally
-    if (!m.fromCache && !ensured) {
+    // Keep an entry in the duck tally, once the server has answered
+    if (!ctx.meta.fromCache && !ensured) {
       ensured = true;
       const ch = {};
-      if (!S.members[me.key]) ch[`members.${me.key}`] = { name: me.name, email: me.email, joined: Date.now() };
-      if (S.ducks[me.key] == null) ch[`ducks.${me.key}`] = 0;
+      if (S.ducks[me().key] == null) ch[`ducks.${me().key}`] = 0;
       if (!S.name) ch.name = 'Our house';
-      // The original house from before sharing: everyone already in it stays in it, even if they haven't opened the new version yet
-      if (hid === 'main') {
-        const missing = Object.values(S.members).map((m) => (m.email || '').toLowerCase()).filter((e) => e && !S.memberEmails.includes(e));
-        if (missing.length) ch.memberEmails = [...S.memberEmails, ...missing];
-      }
       if (Object.keys(ch).length) update(ch);
     }
     prune();
-    render();
-  }, (err) => {
-    console.error(err);
-    if (err.code === 'permission-denied') { leaveHouseLocally(); toast('You’re no longer in that house'); return resolveHouse(); }
-    renderMessage('Can’t open the house', esc(err.message), '<button class="btn dark" data-action="sign-out-now">Sign out</button>');
-  });
-}
+  },
+  views: { today: todayView, week: weekView, month: monthView },
+  settings: pondView,
+  sheets,
+  actions,
+  logo: (size) => size === 'big' ? `<span class="logo-big bob">${duck('#FFC93C', 'foam')}</span>` : `<span class="logo">${duck('#FFC93C', 'foam')}</span>`,
+  subtitle: () => new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }),
+  headerExtra: tallies,
+  onEscape() { if (celEl.innerHTML) { closeCel(); return true; } return false; },
+  starter: {
+    label: 'A ready-made job list',
+    describe: (info) => `${info?.doc?.jobCount || 29} everyday house jobs (dishwasher, laundry, bins, cleaning and monthly checks) with duckie scores. Rename, change or delete any of them.`,
+    emptyLabel: 'An empty list',
+    emptyDescribe: 'Add your own jobs from scratch.',
+    adminHint: 'New houses can start with a copy of your jobs and duckie scores. They never see your ticks, duckies or one-offs, and set bin days aren’t copied.',
+    toDoc: (house) => starterFrom(house.jobs),
+  },
+  messages: {
+    code: (code) => `🦆 You're invited to Scrubber Duckies, an app for keeping on top of house jobs (with a rubber duckie for every job done)!
 
-/* ---------------- boot ---------------- */
-async function boot() {
-  const params = new URLSearchParams(location.search);
-  if (!firebaseConfig || params.has('demo')) { store = demoStore(); resolveHouse(); return; }
-  try { store = await firebaseStore(); }
-  catch (e) {
-    console.error(e);
-    renderMessage('Couldn’t start', 'The app needs signal the very first time it opens on a phone, to download what it needs for offline use. Try again with signal.', '<button class="btn dark" onclick="location.reload()">Try again</button>');
-    return;
-  }
-  store.onAuth((user) => {
-    if (user) resolveHouse();
-    else { leaveHouseLocally(); onboarding = null; me = null; renderSignIn(); }
-  });
-}
+1. Open this link in your browser: ${appLink()}
+2. Sign in with Google, or with an email and password
+3. Tap "Start a house" and enter your code: ${code}
+4. Choose the ready-made job list or start empty
+5. Add it to your home screen (Share → Add to Home Screen) and it will look and behave just like an installed app
 
-/* ---------------- updates ----------------
- * When a new version has been published, the service worker downloads it in the background.
- * Once it's ready we show a banner with a Reload button. */
-function showUpdateBanner() {
-  if (document.getElementById('update-banner')) return;
-  const el = document.createElement('div');
-  el.id = 'update-banner';
-  el.innerHTML = '<span><b>Update ready</b>A new version of the app has downloaded.</span><button type="button">Reload</button>';
-  el.querySelector('button').addEventListener('click', () => location.reload());
-  document.body.appendChild(el);
-}
-if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-  const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) showUpdateBanner(); });
-  navigator.serviceWorker.register('sw.js').then((reg) => {
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && navigator.onLine) reg.update().catch(() => {}); });
-  }).catch(() => {});
-}
-boot();
+The code works once. If Google sign-in won't work, copy the link straight into Safari or Chrome rather than opening it from here.`,
+    invite: (email, house) => `🦆 I've added you to ${house.name || 'our house'} on Scrubber Duckies, our house jobs app!
+
+1. Open this link in your browser: ${appLink()}
+2. Sign in with Google using ${email}
+3. Tap "Join ${house.name || 'the house'}"
+4. Add it to your home screen (Share → Add to Home Screen) and it will look and behave just like an installed app
+
+If Google sign-in won't work, copy the link straight into Safari or Chrome rather than opening it from here.`,
+  },
+});

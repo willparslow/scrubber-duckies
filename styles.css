@@ -1,4 +1,10 @@
+/* Scrubber Duckies' own look. Loaded after core/base.css, so anything here wins.
+   core/ supplies sign-in, houses, Settings, sheets and the tab bar; these styles theme them
+   and add the jobs, the pond and the celebrations. */
 :root {
+  --accent: #12343b;
+  --accent-ink: #fff;
+  --accent-soft: #ffe08a;
   --bg: #eaf6f6;
   --card: #ffffff;
   --ink: #12343b;
@@ -48,7 +54,7 @@ svg.duck { width: 100%; height: 100%; display: block; overflow: visible; }
 .sync.offline { background: #fff4d6; color: var(--amber); }
 .sync.pending { background: #eef2f3; color: var(--muted); }
 .sync.error { background: #fde4e1; color: var(--red); white-space: normal; max-width: 45%; text-align: right; }
-.sync.demo { background: #ece6f5; color: #5b4a86; }
+.sync.local, .sync.demo { background: #ece6f5; color: #5b4a86; }
 .tallies { display: flex; gap: 8px; flex-wrap: wrap; }
 .tally { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 14px; font-weight: 800; font-size: 15px; }
 .tally .mini { width: 22px; height: 22px; flex: none; }
@@ -120,9 +126,11 @@ section { display: flex; flex-direction: column; gap: 8px; }
 .btn { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 48px; padding: 0 16px; border: 0; border-radius: 14px; font-weight: 800; font-size: 15px; width: 100%; }
 .month .btn { width: auto; min-width: 82px; flex: none; min-height: 44px; }
 .btn.dark { background: var(--ink); color: #fff; }
-.btn.primary { background: #fff; color: var(--ink); border: 2px solid var(--line); }
+.btn.primary { background: var(--ink); color: #fff; }
+.btn.google { background: #fff; color: var(--ink); border: 2px solid var(--line); }
 .btn.secondary { background: #eef2f3; color: var(--ink); }
-.btn.danger { background: #fde4e1; color: var(--red); }
+.btn.danger, .btn.danger:not(.ghost) { background: #fde4e1; color: var(--red); }
+.btn.ghost.danger { background: none; }
 .btn.ghost { background: none; color: var(--blue-ink); }
 .btn.t-daily { background: var(--yellow-soft); color: var(--yellow-ink); }
 .btn.t-weekly { background: var(--blue-soft); color: var(--blue-ink); }
@@ -174,11 +182,11 @@ section { display: flex; flex-direction: column; gap: 8px; }
 /* Sheets */
 .sheet-bg { position: fixed; inset: 0; z-index: 40; background: rgba(18,52,59,.45); display: flex; align-items: flex-end; justify-content: center; }
 .sheet-bg.enter { animation: fade .2s ease-out; }
-.sheet-bg.enter .sheet { animation: up .25s ease-out; }
-.sheet { width: 100%; max-width: 560px; max-height: 88vh; overflow-y: auto; background: #fff; border-radius: 24px 24px 0 0; padding: 22px 18px calc(var(--safe-b) + 18px); display: flex; flex-direction: column; gap: 10px; }
-.sheet h2 { margin: 0; font-family: var(--round); font-size: 22px; }
-.sheet h3 { margin: 12px 0 2px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.sheet p { margin: 0 0 6px; color: var(--muted); line-height: 1.4; }
+.sheet-bg.enter .panel { animation: up .25s ease-out; }
+.panel { position: relative; width: 100%; max-width: 560px; max-height: 88vh; overflow-y: auto; background: #fff; border-radius: 24px 24px 0 0; padding: 22px 18px calc(var(--safe-b) + 18px); display: flex; flex-direction: column; gap: 10px; }
+.panel h2 { margin: 0; font-family: var(--round); font-size: 22px; }
+.panel h3 { margin: 12px 0 2px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.panel p { margin: 0 0 6px; color: var(--muted); line-height: 1.4; }
 .edit-row { display: flex; gap: 6px; align-items: center; }
 .field.freq { flex: none; width: 118px; padding-right: 26px; font-size: 15px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234a6870' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 8px center; background-size: 14px; }
 select.field:not(.freq) { padding-right: 32px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234a6870' stroke-width='2.5' stroke-linecap='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; background-size: 14px; }
@@ -322,7 +330,7 @@ section { gap: 10px; }
 .signin .back { align-self: flex-start; border: 0; background: none; color: var(--blue-ink); font-weight: 700; font-size: 15px; padding: 4px 0; }
 .fl { display: block; margin: 8px 0 2px; font-size: 13px; font-weight: 700; color: var(--muted); text-align: left; }
 .hint { margin: 0; font-size: 13.5px; color: #6b858b; line-height: 1.4; text-align: left; }
-.sheet .hint { margin: 0; }
+.panel .hint { margin: 0; }
 .err { color: var(--red); font-weight: 700; font-size: 14px; margin: 0; }
 .onb-card { text-align: left; gap: 8px; }
 .onb-card p { margin: 0; }
@@ -348,3 +356,11 @@ section { gap: 10px; }
 
 .copy-text { resize: none; font-family: inherit; font-size: 14px; line-height: 1.45; white-space: pre-wrap; }
 .member .link + .link { margin-left: 2px; }
+
+/* ---------- Things core/ adds ---------- */
+.panel { background: #fff; }
+.panel .close { background: #eef2f3; color: var(--ink); }
+.row.static { cursor: default; }
+.card > .row, .card > form.row { min-height: 56px; font-size: 16px; }
+.card .row small { display: block; }
+.view > section > .btn.ghost.danger { margin-top: 4px; }

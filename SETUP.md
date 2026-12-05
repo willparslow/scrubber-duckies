@@ -1,6 +1,6 @@
 # Scrubber Duckies: setup guide
 
-> **Sharing with other people.** Each house is private. To let someone start their own house, go to **Pond → Admin → Make a new invite code** and send them the code with the app's link. They sign in, tap **Set up a house**, enter the code and choose to start with a ready-made job list or an empty one. To add someone to *your* house instead, go to **Pond → Your house → Invite** and enter their Gmail address. **Pond → Admin → Share my jobs as the starter list** makes your current jobs (and duckie scores) the ready-made list for new houses.
+> **Sharing with other people.** Each house is private. To let someone start their own house, go to **Pond → Admin → Make a new invite code** and send them the code with the app's link. They sign in, tap **Start a house**, enter the code and choose to start with a ready-made job list or an empty one. To add someone to *your* house instead, go to **Pond → Your house → Invite someone by email**, enter their Gmail address, then tap **Copy message** and send it to them. **Pond → Admin → Share mine as the starter** makes your current jobs (and duckie scores) the ready-made list for new houses.
 
 
 About 20 minutes, all free, done once. It's the same recipe as the Meal Planner.
@@ -9,7 +9,7 @@ The app comes in two parts:
 - **The app itself**: these files, hosted on GitHub Pages.
 - **Your shared data**: stored in Firebase (Google). It syncs between both phones and keeps a copy on each phone, so it works with no signal.
 
-Until step 2 is done, the app runs in **demo mode**: everything works, but it only saves on one phone. You can try it straight away: open `index.html` through any web server and add `?demo` to the address.
+Until step 2 is done, the app runs in **local mode**: everything works, but it only saves on one phone. You can try it straight away: open `index.html` through any web server and add `?local` to the address (add `&as=someone@test` in a second tab to pretend to be someone else).
 
 ---
 
@@ -22,7 +22,7 @@ Until step 2 is done, the app runs in **demo mode**: everything works, but it on
 4. **Create the database:** go to *Build → Firestore Database → Create database*.
    - Location: choose **europe-west2 (London)**.
    - Start in **production mode**.
-5. **Lock it down:** in Firestore, open the **Rules** tab. Paste in the contents of `firestore.rules`, replace `ADMIN_EMAIL` with your Gmail address and `LEGACY_EMAIL_1` and `LEGACY_EMAIL_2` with yours and Tessa's (all lower case, keep the quotes), then click **Publish**.
+5. **Lock it down:** in Firestore, open the **Rules** tab. Paste in the contents of `firestore.rules`, replace `ADMIN_EMAIL` with your Gmail address (all lower case, keep the quotes), then click **Publish**.
 
 ## 2. Get the app's Firebase config (about 2 min)
 
@@ -54,7 +54,7 @@ These values are safe to put on a public website. What keeps your data private i
 ## 4. Set up each phone (about 2 min each)
 
 1. Open the link on the phone **while you have signal**.
-2. Tap **Continue with Google** and pick the Gmail address you put in the rules. You (the admin) tap **Set up a house**. Then invite your partner from **Pond → Your house**; they sign in and tap **Join**.
+2. Tap **Continue with Google** and pick the Gmail address you put in the rules. You (the admin) tap **Start a house**. Then invite your partner from **Pond → Your house**; they sign in and tap **Join**.
 3. **Add it to the home screen:**
    - **iPhone (Safari):** tap Share → *Add to Home Screen*.
    - **Android (Chrome):** tap ⋮ → *Install app* (or *Add to Home screen*).
