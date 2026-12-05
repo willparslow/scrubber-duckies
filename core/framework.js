@@ -369,7 +369,7 @@ function settingsView() {
   if (SHARED) {
     const people = Object.entries(S.members).map(([k, m]) => `<div class="row static"><span class="main">${esc(m.name)}${k === me.key ? ' (you)' : ''}<small>${esc(m.email || '')}</small></span>
       ${k !== me.key ? `<button class="link danger" data-action="remove-member" data-email="${esc(m.email)}">Remove</button>` : ''}</div>`).join('');
-    const pending = Object.values(S.pendingInvites).map((p) => `<div class="row static"><span class="main">${esc(p.email)}<small>Invited, not joined yet</small></span>
+    const pending = Object.values(S.pendingInvites).filter((p) => !S.memberEmails.includes(p.email)).map((p) => `<div class="row static"><span class="main">${esc(p.email)}<small>Invited, not joined yet</small></span>
       <button class="link" data-action="copy-invite-msg" data-email="${esc(p.email)}">Copy message</button><button class="link danger" data-action="cancel-invite" data-email="${esc(p.email)}">Cancel</button></div>`).join('');
     out += `<section><div class="sec"><h2>Your ${esc(W)}</h2></div><div class="card">
       <form class="row static" data-action="rename"><input class="field bare" name="name" id="space-rename" value="${esc(S.name)}" maxlength="60" aria-label="Name"><button class="link">Save</button></form>

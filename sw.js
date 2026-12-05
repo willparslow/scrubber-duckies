@@ -3,7 +3,7 @@
 //
 // The one line to change per app: VERSION. Bump it whenever you publish changed files,
 // so phones pick up the update. Add any new files you create to APP_FILES.
-const VERSION = 'scrubber-duckies-v15';
+const VERSION = 'scrubber-duckies-v16';
 const APP_FILES = ['./app.js', './styles.css'];
 
 // Shared, identical in every app below this line.
