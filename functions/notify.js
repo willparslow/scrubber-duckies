@@ -65,3 +65,8 @@ function notificationsFor(before, after, now = Date.now()) {
 }
 
 module.exports = { notificationsFor, levelOf, LEVELS };
+
+// Hourly reminders aren't switched on for Scrubber Duckies (REMINDERS: false in config.js).
+// To add some, return them from here: see the app template's notify.js for an example.
+function remindersFor() { return []; }
+module.exports.remindersFor = remindersFor;
