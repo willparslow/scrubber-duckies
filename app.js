@@ -9,10 +9,12 @@
 //    log:      { [entryId]: { job, by, at, pts, name?, sweep?, unlocks? } }   one entry per job done, so phones never clash
 //    ducks:    { [personKey]: number }                                      added to with INC, never overwritten
 //    unlocked: { [monthlyJobId]: true }                                     rare ducks collected
+//    skips:    { [jobId]: { at, by } }                                      'not needed today / this week' (daily and weekly jobs)
 //  plus name, members, memberEmails, pendingInvites (looked after by core/).
 // ------------------------------------------------------------------
 import { startApp, ctx, update, render, openSheet, closeSheet, refreshSheet, openConfirm } from './core/framework.js';
 import { DEL, INC, esc, rid, slug, plural, toast, appLink, ls } from './core/util.js';
+import { swipeable } from './core/swipe.js';
 
 // Keys from before the template: keep the house id (so it opens offline straight away) and the Pond tab
 try {
@@ -196,17 +198,22 @@ function roundOf(jobId, since) {
   const es = Object.values(S.log).filter((e) => e.job === jobId && e.at >= since).sort((a, b) => a.at - b.at);
   return { count: es.length, doers: [...new Set(es.map((e) => e.by))] };
 }
+/** Marked 'not needed' in the current round (today, this week or this collection), and not done since */
+function skippedSince(jobId, since) {
+  const k = S.skips?.[jobId];
+  return !!k && k.at >= since && !Object.values(S.log).some((e) => e.job === jobId && e.at >= k.at);
+}
 /** Where a job stands right now */
 function status(job) {
   const last = lastFor(job.id);
   const days = last ? daysAgo(last.at) : null;
   if (job.freq === 'oneoff') return { last, days, done: !!last, doneToday: !!last && last.at >= startOfDay() };
-  if (job.freq === 'daily') return { last, days, done: !!last && last.at >= startOfDay(), ...roundOf(job.id, startOfDay()) };
+  if (job.freq === 'daily') return { last, days, done: !!last && last.at >= startOfDay(), skipped: skippedSince(job.id, startOfDay()), ...roundOf(job.id, startOfDay()) };
   if (job.freq === 'weekly' && job.days?.length) {
     const r = setDayRound(job.days);
-    return { last, days, done: !!last && last.at >= r.start, setDays: true, next: r.next, ...roundOf(job.id, r.start) };
+    return { last, days, done: !!last && last.at >= r.start, skipped: skippedSince(job.id, r.start), setDays: true, next: r.next, ...roundOf(job.id, r.start) };
   }
-  if (job.freq === 'weekly') return { last, days, done: !!last && last.at >= startOfWeek(), ...roundOf(job.id, startOfWeek()) };
+  if (job.freq === 'weekly') return { last, days, done: !!last && last.at >= startOfWeek(), skipped: skippedSince(job.id, startOfWeek()), ...roundOf(job.id, startOfWeek()) };
   if (job.freq === 'fortnightly') {
     const done = last != null && days < 14;
     return { last, days, done, dueIn: last ? 14 - days : 0, overdue: !done, soon: !last || days >= 10 };
@@ -298,7 +305,7 @@ function complete(id) {
   if (overdue) pts *= 2;
   let sweep = false;
   if (job.freq === 'daily') {
-    const others = jobsOf('daily').filter((j) => j.id !== id);
+    const others = jobsOf('daily').filter((j) => j.id !== id && !status(j).skipped);
     const sweptToday = Object.values(S.log).some((e) => e.sweep && e.at >= startOfDay());
     if (!sweptToday && others.every((j) => status(j).done)) { sweep = true; pts += 5; }
   }
@@ -310,6 +317,7 @@ function complete(id) {
   if (isNewDuck) entry.unlocks = true;
   const ch = { [`log.${eid}`]: entry, [`ducks.${me().key}`]: INC(pts) };
   if (isNewDuck) ch[`unlocked.${id}`] = true;
+  if (S.skips?.[id]) ch[`skips.${id}`] = DEL;
   seenLog?.add(eid);
   update(ch);
 
@@ -317,7 +325,7 @@ function complete(id) {
   const lb = levelOf(before), la = levelOf(after);
   const levelUp = la.name !== lb.name ? la.name : null;
   const by = person(me().key).name;
-  if (sweep) celebrate('sweep', { title: 'Clean sweep!', sub: `All ${jobsOf('daily').length} daily jobs done today. Bonus duckies!`, pts, levelUp });
+  if (sweep) celebrate('sweep', { title: 'Clean sweep!', sub: 'Every daily job that needed doing is done. Bonus duckies!', pts, levelUp });
   else if (job.freq === 'daily') celebrate('daily', { title: pick(DAILY_TITLES), sub: `${job.name} · ${by}`, pts, levelUp });
   else if (job.freq === 'oneoff') {
     const tier = pts >= 10 ? 'fort' : pts >= 3 ? 'weekly' : 'daily';
@@ -350,8 +358,34 @@ function tallies() {
   return `<div class="tallies">${t}<span class="tally level">${esc(levelOf(total).name)}</span></div>`;
 }
 
-function jobRow(job) {
+/* ---------------- swiping ----------------
+ * Right (left-to-right): done, again and again. Left: not needed today / this week (daily and weekly).
+ * Tapping still works exactly as before. */
+const ICON_DONE = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const ICON_SKIP = '<svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>';
+const notNeeded = (job) => job.freq === 'daily' ? 'Not today' : job.days?.length ? 'Not this time' : 'Not this week';
+function swipeRow(job, html) {
   const st = status(job);
+  const canSkip = (job.freq === 'daily' || job.freq === 'weekly') && !st.done && !st.skipped;
+  return swipeable(html, {
+    id: job.id,
+    right: { action: 'swipe-done', label: st.done ? 'Again' : 'Done', icon: ICON_DONE, color: '#2f855a' },
+    left: canSkip ? { action: 'skip', label: notNeeded(job), icon: ICON_SKIP, color: '#64748b', away: true } : null,
+  });
+}
+
+function jobRow(job) {
+  return swipeRow(job, jobRowInner(job));
+}
+function jobRowInner(job) {
+  const st = status(job);
+  if (st.skipped) {
+    const by = person(S.skips[job.id].by).name;
+    return `<button class="job skipped" data-action="unskip" data-id="${esc(job.id)}">
+      <span class="check"></span>
+      <span class="main"><span class="name">${esc(job.name)}</span><span class="sub">${esc(notNeeded(job))} · ${esc(by)} · tap to bring back</span></span>
+      <span class="chip ${job.freq}">+${ptsOf(job)}</span></button>`;
+  }
   const p = st.done && st.last ? person(st.last.by) : null;
   let sub;
   if (job.freq === 'fortnightly') {
@@ -371,6 +405,9 @@ function jobRow(job) {
     <span class="chip ${job.freq}">+${ptsOf(job)}</span></button>`;
 }
 function dueRow(job) {
+  return swipeRow(job, dueRowInner(job));
+}
+function dueRowInner(job) {
   const st = status(job);
   const sub = st.setDays ? `${daysLabel(job.days)} · next ${nextLabel(st.next)}`
     : job.freq === 'weekly' ? (job.note || 'Weekly')
@@ -384,10 +421,16 @@ function dueRow(job) {
 const sectionHead = (title, right) => `<div class="sec"><h2>${title}</h2><span>${right}</span></div>`;
 
 function todayView() {
-  const daily = jobsOf('daily');
+  const all = jobsOf('daily');
+  const daily = all.filter((j) => !status(j).skipped);
+  const skipped = all.filter((j) => status(j).skipped);
   const doneN = daily.filter((j) => status(j).done).length;
   const pct = daily.length ? Math.round(doneN / daily.length * 100) : 0;
-  const msg = !daily.length ? 'No daily jobs set up.' : doneN === daily.length ? 'Clean sweep! Every daily job is done.' : `${daily.length - doneN} to go. Finish them all for a Clean Sweep bonus (+5).`;
+  const msg = !all.length ? 'No daily jobs set up.'
+    : !daily.length ? 'Nothing needed today. Enjoy it!'
+    : doneN === daily.length ? `Clean sweep! Everything that needed doing is done${skipped.length ? ` (${skipped.length} not needed)` : ''}.`
+    : `${daily.length - doneN} to go. Finish them all for a Clean Sweep bonus (+5).`;
+  const hint = ls.get('swiped') ? '' : '<p class="swipe-hint">Swipe a job right when it’s done, or left if it’s not needed today.</p>';
 
   // Reminders for jobs on set days (like the recycling): the evening before and on the day, until it's done
   let bin = '';
@@ -404,13 +447,14 @@ function todayView() {
   // One-offs stay until done, then show as done for the rest of that day
   const oneoffs = jobsOf('oneoff').filter((j) => { const st = status(j); return !st.done || st.doneToday; })
     .sort((a, b) => Number(status(a).done) - Number(status(b).done) || (a.created || 0) - (b.created || 0));
-  const due = [...jobsOf('weekly').filter((j) => !status(j).done), ...jobsOf('fortnightly').filter((j) => status(j).soon)];
+  const due = [...jobsOf('weekly').filter((j) => !status(j).done && !status(j).skipped), ...jobsOf('fortnightly').filter((j) => status(j).soon)];
   return `<div class="hero"><div class="row1"><span>Today’s jobs</span><b>${doneN} of ${daily.length} done</b></div>
       <div class="bar"><i style="width:${pct}%"></i></div><p>${msg}</p></div>
     ${bin}
     <section>${sectionHead('One-offs', '<button class="add-link" data-action="add-oneoff">+ Add</button>')}
       ${oneoffs.length ? oneoffs.map((j) => jobRow(j)).join('') : '<button class="add-oneoff" data-action="add-oneoff"><span>+</span>Add a one-off job</button>'}</section>
-    <section>${sectionHead('Every day', `${sumPts(daily)} duckies to grab`)}${daily.map((j) => jobRow(j)).join('')}</section>
+    <section>${sectionHead('Every day', `${sumPts(daily)} duckies to grab`)}${hint}${daily.map((j) => jobRow(j)).join('')}
+      ${skipped.length ? `<div class="skipped-head">Not needed today</div>${skipped.map((j) => jobRow(j)).join('')}` : ''}</section>
     <section>${sectionHead('Still to do this week', `${due.length} left`)}
       ${due.length ? due.map(dueRow).join('') : '<p class="happy">Everything for this week is done. Feet up!</p>'}</section>`;
 }
@@ -538,6 +582,18 @@ const actions = {
     else complete(id);
   },
   do(el) { complete(el.dataset.id); },
+  'swipe-done'(el) { ls.set('swiped', '1'); complete(el.dataset.id); },
+  skip(el) {
+    const id = el.dataset.id, job = S.jobs[id]; if (!job) return;
+    ls.set('swiped', '1');
+    update({ [`skips.${id}`]: { at: Date.now(), by: me().key } });
+    toast(`${esc(job.name)}: ${esc(notNeeded(job).toLowerCase())}`);
+  },
+  unskip(el) {
+    const id = el.dataset.id, job = S.jobs[id]; if (!job) return;
+    update({ [`skips.${id}`]: DEL });
+    toast(`${esc(job.name)} is back on the list`);
+  },
   again(el) { closeSheet(); complete(el.dataset.id); },
   undo(el) { const eid = el.dataset.eid; closeSheet(); undo(eid); },
   'close-cel'() { closeCel(); },
@@ -643,7 +699,7 @@ startApp({
     return { jobs: wantsStarter ? (starter?.jobs || defaultJobs()) : {}, log: {}, ducks: { [person.key]: 0 }, unlocked: {} };
   },
   normalize(d) {
-    d.jobs ||= {}; d.log ||= {}; d.ducks ||= {}; d.unlocked ||= {};
+    d.jobs ||= {}; d.log ||= {}; d.ducks ||= {}; d.unlocked ||= {}; d.skips ||= {};
     return d;
   },
   onData(data, prev) {

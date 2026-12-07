@@ -3,13 +3,13 @@
 //
 // The one line to change per app: VERSION. Bump it whenever you publish changed files,
 // so phones pick up the update. Add any new files you create to APP_FILES.
-const VERSION = 'scrubber-duckies-v17';
+const VERSION = 'scrubber-duckies-v18';
 const APP_FILES = ['./app.js', './styles.css'];
 
 // Shared, identical in every app below this line.
 const CORE_FILES = [
   './', './index.html', './app.config.js', './firebase-config.js', './manifest.webmanifest',
-  './core/framework.js', './core/util.js', './core/store-local.js', './core/store-firebase.js', './core/push.js', './core/base.css',
+  './core/framework.js', './core/util.js', './core/store-local.js', './core/store-firebase.js', './core/push.js', './core/swipe.js', './core/base.css',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
 ];
 const FIREBASE_CDN = 'https://www.gstatic.com/firebasejs/';

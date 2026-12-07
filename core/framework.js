@@ -7,8 +7,10 @@ import { APP } from '../app.config.js';
 import { esc, ls, toast, appLink, keyOf, plural, isIphone } from './util.js';
 import { localStore } from './store-local.js';
 import { pushSettingsRow, pushSheetHTML, pushActions, pushIsOn } from './push.js';
+import { wireSwipes } from './swipe.js';
 
 const SHARED = APP.space === 'shared';
+const WORDS = APP.spaceWordPlural || `${APP.spaceWord}s`;   // e.g. 'families', set in app.config.js when adding s is wrong
 
 /** Everything the app may read. ctx.S is the space document; treat it as read-only and change it with update(). */
 export const ctx = {
@@ -61,6 +63,8 @@ export async function copyText(text, done = 'Copied') {
  * @param {Object<string, Function>} [app.actions] data-action handlers: (el, event, formData) => void
  * @param {() => string} [app.settings]           your own rows at the top of the Settings tab
  * @param {() => string} [app.headerExtra]        extra HTML under the header title
+ * @param {(tab) => [string, string]} [app.pageTitle] the header's title and subtitle for each tab (default: app name)
+ * @param {(tab) => number|string} [app.tabBadge]  a small count on a tab, e.g. items left to buy (0 or '' hides it)
  * @param {(S, prev) => void} [app.onData]        runs after each new copy of the document arrives
  * @param {(size) => string} [app.logo]           HTML for the logo ('small' in the header, 'big' on sign-in); default: the app icon
  * @param {() => string} [app.subtitle]           the line under the app name in the header
@@ -188,7 +192,11 @@ export function render() {
   const a = document.activeElement;
   const keep = a && a.id && a.matches('input, textarea') ? { id: a.id, value: a.value, s: a.selectionStart, e: a.selectionEnd } : null;
   $tabbar.hidden = APP.tabs.length < 2;
-  for (const b of $tabbar.querySelectorAll('button')) b.setAttribute('aria-current', b.dataset.tab === ctx.ui.tab ? 'page' : 'false');
+  for (const b of $tabbar.querySelectorAll('button')) {
+    b.setAttribute('aria-current', b.dataset.tab === ctx.ui.tab ? 'page' : 'false');
+    const badge = b.querySelector('.badge'), n = def.tabBadge?.(b.dataset.tab);
+    badge.hidden = !n; badge.textContent = n || '';
+  }
   const view = ctx.ui.tab === 'settings' ? settingsView : (def.views[ctx.ui.tab] || Object.values(def.views)[0]);
   $app.innerHTML = header() + `<main class="view">${view()}</main>`;
   paintSheet(false);
@@ -214,14 +222,16 @@ const logo = (size) => def.logo?.(size) ?? `<img class="${size === 'big' ? 'logo
 
 function header() {
   const st = syncState();
-  const sub = def.subtitle ? def.subtitle() : SHARED ? esc(ctx.S.name || '') : `Hi ${esc(ctx.me?.name || '')}`;
+  const own = def.pageTitle?.(ctx.ui.tab);
+  const title = own ? own[0] : esc(APP.name);
+  const sub = own ? (own[1] || '') : def.subtitle ? def.subtitle() : SHARED ? esc(ctx.S.name || '') : `Hi ${esc(ctx.me?.name || '')}`;
   return `<header class="top"><div class="brand">${logo('small')}
-    <div><h1>${esc(APP.name)}</h1><p>${sub}</p></div>
+    <div><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ''}</div>
     <span class="sync ${st.cls}" role="status">${esc(st.text)}</span></div>${def.headerExtra?.() || ''}</header>`;
 }
 
 function buildTabbar() {
-  $tabbar.innerHTML = APP.tabs.map((t) => `<button data-action="tab" data-tab="${t.id}"><span class="pill">${t.icon}</span><span>${esc(t.label)}</span></button>`).join('');
+  $tabbar.innerHTML = APP.tabs.map((t) => `<button data-action="tab" data-tab="${t.id}"><span class="pill">${t.icon}<b class="badge" hidden></b></span><span>${esc(t.label)}</span></button>`).join('');
 }
 
 function paintSheet(entering) {
@@ -361,6 +371,10 @@ function starterChoice(o) {
 }
 
 /* ---------------- the Settings tab ---------------- */
+/** The Settings section (your space, invites, notifications, admin, backup, sign out). It has its own
+ *  tab when APP.tabs includes 'settings'; an app can also show it inside one of its own views. */
+export function settingsHTML() { return settingsView(); }
+
 function settingsView() {
   const S = ctx.S, me = ctx.me, W = APP.spaceWord, local = ctx.store.kind === 'local';
   const row = (action, title, small = '', extra = '') => `<button class="row" data-action="${action}" ${extra}><span class="main">${title}${small ? `<small>${small}</small>` : ''}</span><span class="chev">›</span></button>`;
@@ -388,7 +402,7 @@ function settingsView() {
 
   out += '<section><div class="sec"><h2>This phone</h2></div><div class="card">';
   if (APP.push?.enabled) out += pushSettingsRow(ctx, row);
-  if (ctx.isAdmin && SHARED && APP.joining === 'admin-codes') out += row('admin', 'Admin', 'Invite codes for new ' + W + 's');
+  if (ctx.isAdmin && SHARED && APP.joining === 'admin-codes') out += row('admin', 'Admin', 'Invite codes for new ' + WORDS);
   out += row('backup', 'Download a backup', 'A copy of everything, as a file');
   out += local
     ? '<div class="row static"><span class="main">Saved on this phone only<small>Add a Firebase config to sync between phones</small></span></div>'
@@ -413,10 +427,10 @@ function adminSheet() {
   return `<h2>Admin</h2><p>Each code lets one new ${esc(APP.spaceWord)} start.</p>
     <button class="btn primary" data-action="new-code">Make a new code</button>
     <div class="card">${codes || '<p class="hint pad">No codes yet.</p>'}</div>
-    ${def.starter ? `<h3>${esc(def.starter.label || 'Starter list')}</h3><p>${esc(def.starter.adminHint || `New ${APP.spaceWord}s can start with a copy of yours.`)}</p>
+    ${def.starter ? `<h3>${esc(def.starter.label || 'Starter list')}</h3><p>${esc(def.starter.adminHint || `New ${WORDS} can start with a copy of yours.`)}</p>
       <p class="hint">${adminData.starter ? `Last shared ${new Date(adminData.starter.updatedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}` : 'Not shared yet.'}</p>
       <button class="btn secondary" data-action="publish-starter">${adminData.starter ? 'Update it from mine' : 'Share mine as the starter'}</button>` : ''}
-    <p class="hint">${plural(adminData.spaces.length, APP.spaceWord)} so far: ${adminData.spaces.map((s) => `${esc(s.name)} (${s.count})`).join(', ')}</p>`;
+    <p class="hint">${adminData.spaces.length} ${adminData.spaces.length === 1 ? esc(APP.spaceWord) : esc(WORDS)} so far: ${adminData.spaces.map((s) => `${esc(s.name)} (${s.count})`).join(', ')}</p>`;
 }
 async function loadAdmin() {
   adminData = null;
@@ -540,7 +554,7 @@ const coreActions = {
     copyText(def.messages?.invite?.(email, ctx.S) || `I've added you to ${name} on ${APP.name}!\n\n1. Open this link on your phone: ${appLink()}\n2. Sign in using ${email}\n3. Tap "Join ${name}"`, 'Invite message copied. Paste it into WhatsApp or an email.');
   },
   'publish-starter'() {
-    openConfirm('Share yours as the starter?', `New ${APP.spaceWord}s will be able to start with a copy. Ones already set up aren’t affected.`, 'Share it', async () => {
+    openConfirm('Share yours as the starter?', `New ${WORDS} will be able to start with a copy. Ones already set up aren’t affected.`, 'Share it', async () => {
       try { await ctx.store.publishStarter(def.starter.toDoc(ctx.S)); toast('Starter updated'); } catch (e) { toast(`Couldn’t share it: ${esc(e.code || e.message)}`); }
       loadAdmin();
     }, { danger: false, back: { type: 'admin' } });
@@ -563,6 +577,7 @@ function wireEvents() {
     if (!fn) return console.warn('No action called', name);
     Promise.resolve(fn(el, ev, data)).catch((e) => { console.error(e); toast(esc(e.friendly || e.message)); });
   };
+  wireSwipes(run);   // rows made with swipeable() from core/swipe.js
   const typed = (el) => ['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName);
   document.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-action]');
